@@ -200,8 +200,38 @@ FIRST_PEAK_REFINE_SAMPLES = 3
 # The search starts this many samples before the crossing, as a safety margin.
 FIRST_PEAK_START_MARGIN_SAMPLES = 2
 
+# --- which peak is the static one ("peak_after_jump") ----------------------
+# When the motion turns around, the CoF first stays near zero for a moment
+# (the play of the machine) and then jumps up. Small bumps on that plateau
+# are not the static friction; the first peak after the jump is. These
+# numbers were set with about 70 tests reviewed by hand (December 2026):
+# 99.4 % of their cycles get the same static CoF as chosen by hand.
+#
+# The number of this rule. It is saved with every evaluation, so
+# evaluate_all_again.py knows which tests were evaluated with an older one.
+# Add 1 when the rule is changed. (1 = each stroke on its own, 2 = all
+# strokes of a step use the same peak.)
+STATIC_PEAK_RULE = 2
+# A peak lower than this part of the cycle's dynamic CoF is on the plateau.
+STATIC_PEAK_MIN_PART = 0.15
+# So is a peak after which the CoF still jumps to more than this many times
+# its height, within this part of the stroke. (The plateau is not always
+# close to zero: the Offset can move it up or down.)
+STATIC_PEAK_JUMP_FACTOR = 2.0
+STATIC_PEAK_JUMP_PART = 0.05
+# The search starts this part of the stroke before the pulse edge, for a
+# stroke that jumps a little earlier than the others of its step.
+STATIC_PEAK_EARLY_PART = 0.02
+# All strokes of a step in the same direction look alike, so they should all
+# get the same peak (see use_usual_peak). Two peaks count as the same one
+# when they are this close together, counted from their pulse edges. (The
+# CoF vibrates after the jump, with a peak about every 6 ms.)
+SAME_PEAK_S = 0.0025
+# With fewer strokes than this there is no "usual" peak.
+USUAL_PEAK_MIN_STROKES = 4
 
-def find_first_peak(Stroke, start_i, dyn_start_i, sign):
+
+def find_first_peak(Stroke, start_i, dyn_start_i, sign, end_i=None, dynamic_level=None):
     """Index of the FIRST peak of sign * Stroke after a zero crossing.
 
     All indices are 0-based positions in `Stroke`. `start_i` is the zero
@@ -215,11 +245,22 @@ def find_first_peak(Stroke, start_i, dyn_start_i, sign):
     minimum width or height - so it is the first breakaway bump, however
     small, and not a later, bigger one.
 
+    With `end_i` (the end of the cycle) and `dynamic_level` (its dynamic
+    CoF, without sign) the bumps on the plateau before the jump are passed
+    over, so it is the first peak after the jump (see STATIC_PEAK_MIN_PART).
+
     Returns the raw index of the peak, or None when the signal never turns
     down before the dynamic plateau.
     """
     n = len(Stroke)
-    lo = start_i - FIRST_PEAK_START_MARGIN_SAMPLES
+    skip_plateau = end_i is not None and dynamic_level is not None
+    margin = FIRST_PEAK_START_MARGIN_SAMPLES
+    look_ahead = 0
+    if skip_plateau:
+        stroke_samples = end_i - start_i
+        margin = max(margin, int(round(STATIC_PEAK_EARLY_PART * stroke_samples)))
+        look_ahead = max(3, int(round(STATIC_PEAK_JUMP_PART * stroke_samples)))
+    lo = start_i - margin
     if lo < 0:
         lo = 0
     hi = dyn_start_i
@@ -229,8 +270,10 @@ def find_first_peak(Stroke, start_i, dyn_start_i, sign):
         return None
 
     region = np.asarray(Stroke[lo:hi], dtype=float) * sign
+    # A little more than the region is smoothed (look_ahead), to see what
+    # comes after a peak close to its end.
     smoothed = (
-        pd.Series(region)
+        pd.Series(np.asarray(Stroke[lo : hi + look_ahead], dtype=float) * sign)
         .rolling(window=FIRST_PEAK_SMOOTH_SAMPLES, center=True, min_periods=1)
         .median()
         .to_numpy()
@@ -239,10 +282,16 @@ def find_first_peak(Stroke, start_i, dyn_start_i, sign):
     # The median can give a peak a flat top of equal values; ">=" on the
     # left and ">" on the right lands on the last sample of such a top.
     candidate = -1
-    for m in range(1, len(smoothed) - 1):
+    for m in range(1, len(region) - 1):
         if smoothed[m] <= 0:
             continue
         if smoothed[m] >= smoothed[m - 1] and smoothed[m] > smoothed[m + 1]:
+            if skip_plateau:
+                if smoothed[m] < STATIC_PEAK_MIN_PART * dynamic_level:
+                    continue
+                highest_after = smoothed[m + 1 : m + 1 + look_ahead].max()
+                if highest_after > STATIC_PEAK_JUMP_FACTOR * smoothed[m]:
+                    continue
             candidate = m
             break
 
@@ -265,6 +314,113 @@ def find_first_peak(Stroke, start_i, dyn_start_i, sign):
     return lo + best_m
 
 
+def usual_peak_delays(delays):
+    """How long after its pulse edge each stroke of a step should have its
+    static peak, when all strokes use the peak most of them have. `delays`
+    are the delays [s] of the peaks found so far, one per stroke, in order.
+    None when there is no peak that at least half of the strokes have.
+
+    The delay can become slowly longer or shorter along a step, because the
+    real speed is not exactly the nominal one. So the usual delays are a
+    straight line over the strokes: of all lines through two strokes, the
+    one that fits the most strokes (and of equally good ones, the one with
+    the earliest peaks)."""
+    count = len(delays)
+    if count < USUAL_PEAK_MIN_STROKES:
+        return None
+    numbers = np.arange(count)
+    delays = np.asarray(delays, dtype=float)
+    best_line = None
+    best_fitting = 0
+    for i in range(count):
+        for j in range(i + 1, count):
+            slope = (delays[j] - delays[i]) / (j - i)
+            line = delays[i] + slope * (numbers - i)
+            fitting = int((np.abs(delays - line) <= SAME_PEAK_S).sum())
+            is_better = fitting > best_fitting
+            if fitting == best_fitting and line.mean() < best_line.mean():
+                is_better = True
+            if is_better:
+                best_line = line
+                best_fitting = fitting
+            if best_fitting == count:
+                return best_line
+    if best_fitting < count / 2:
+        return None
+    return best_line
+
+
+def peak_near(Stroke, from_i, to_i, sign, wanted_i, max_distance):
+    """Index of the peak of sign * Stroke closest to `wanted_i`, looked for
+    between from_i and to_i and at most `max_distance` samples away. None
+    when there is none."""
+    if from_i < 0:
+        from_i = 0
+    region = np.asarray(Stroke[from_i:to_i], dtype=float) * sign
+    if len(region) < FIRST_PEAK_SMOOTH_SAMPLES:
+        return None
+    smoothed = filter_fast(pd.Series(region), FIRST_PEAK_SMOOTH_SAMPLES).to_numpy()
+    nearest = None
+    for m in range(1, len(smoothed) - 1):
+        if smoothed[m] <= 0:
+            continue
+        if smoothed[m] >= smoothed[m - 1] and smoothed[m] > smoothed[m + 1]:
+            distance = abs(from_i + m - wanted_i)
+            if distance > max_distance:
+                continue
+            if nearest is None or distance < abs(from_i + nearest - wanted_i):
+                nearest = m
+    if nearest is None:
+        return None
+    # The exact peak, from the raw values around it (as in find_first_peak).
+    first = max(nearest - FIRST_PEAK_REFINE_SAMPLES, 0)
+    last = min(nearest + FIRST_PEAK_REFINE_SAMPLES, len(region) - 1)
+    return from_i + first + int(np.argmax(region[first : last + 1]))
+
+
+def use_usual_peak(Time, Stroke, strokes):
+    """Give all strokes of a step in the same direction the same static peak.
+
+    Which peak find_first_peak takes can depend on very little: a first
+    peak of 13 % of the dynamic CoF is passed over, one of 18 % is taken.
+    So a stroke whose peak comes clearly earlier or later than in most other
+    strokes of its step gets the peak at the usual place instead, if it has
+    one there.
+
+    `strokes` is a list of {"step": number of the step, "sign": +1 or -1,
+    "edge_i", "end_i", "dyn_start_i", "peak_i": 0-based positions in Time
+    and Stroke}, in order of time. "peak_i" is changed in place."""
+    groups = {}
+    for stroke in strokes:
+        key = (stroke["step"], stroke["sign"])
+        if key not in groups:
+            groups[key] = []
+        groups[key].append(stroke)
+
+    for group in groups.values():
+        delays = []
+        for stroke in group:
+            delays.append(Time[stroke["peak_i"]] - Time[stroke["edge_i"]])
+        usual = usual_peak_delays(delays)
+        if usual is None:
+            continue
+        for k in range(len(group)):
+            stroke = group[k]
+            if abs(delays[k] - usual[k]) <= SAME_PEAK_S:
+                continue
+            sample_time = Time[stroke["edge_i"] + 1] - Time[stroke["edge_i"]]
+            wanted_i = stroke["edge_i"] + usual[k] / sample_time
+            max_distance = SAME_PEAK_S / sample_time
+            early_i = stroke["edge_i"] - int(round(
+                STATIC_PEAK_EARLY_PART * (stroke["end_i"] - stroke["edge_i"])
+            ))
+            peak_i = peak_near(
+                Stroke, early_i, stroke["dyn_start_i"], stroke["sign"], wanted_i, max_distance,
+            )
+            if peak_i is not None:
+                stroke["peak_i"] = peak_i
+
+
 def Evaluate(
     df, minima, column, static_cof_range, beginning_dynamic_range, ending_dynamic_range,
     static_mode="fixed_window",
@@ -279,10 +435,18 @@ def Evaluate(
     static_mode decides how the static CoF is found:
       "fixed_window" - the peak/trough of `column` within the first
                        `static_cof_range`% of the cycle (the original rule);
-      "first_peak"   - the first peak after the zero crossing, searched up
-                       to the start of the dynamic window (find_first_peak);
-                       cycles with no such peak fall back to the fixed
-                       window.
+      "peak_after_jump" - the first peak after the CoF has jumped up,
+                       searched up to the start of the dynamic window
+                       (find_first_peak, which passes over the small bumps
+                       before the jump); a cycle with no such peak gets the
+                       biggest value before the dynamic window. Then all
+                       strokes of a step in one direction get the same peak
+                       (use_usual_peak);
+      "first_peak"   - the first peak after the zero crossing, however
+                       small. Used until December 2026; only still needed
+                       to find the pulse offsets of tests saved then
+                       (pipeline.find_pulse_boxes). Cycles with no such
+                       peak fall back to the fixed window.
 
     Cycles whose start index equals its rounded end index, or that fail for
     any other reason, are skipped (logged as a warning, not raised) — this
@@ -342,24 +506,49 @@ def Evaluate(
     for j in range(len(negMinTime)):
         startIndex.append(Time.index(negMinTime[j]) + 1)
 
-    def replace_with_first_peak(prevIndex, nextIndex, sign):
-        """In "first_peak" mode, swap the static value just appended (found
-        with the fixed window) for the first peak after the crossing, if
-        there is one. prevIndex/nextIndex are 1-based rows like startIndex;
+    # "peak_after_jump" only: what use_usual_peak needs about each cycle, and
+    # in "cycle" its position in maxStroke.
+    strokes = []
+
+    def replace_with_peak(prevIndex, nextIndex, sign):
+        """In the two peak modes, swap the static value just appended (found
+        with the fixed window) for the peak after the crossing, if there is
+        one. prevIndex/nextIndex are 1-based rows like startIndex;
         find_first_peak wants 0-based ones, hence the -1s. `sign` is the
         cycle's +1 / -1 from cycle_sign()."""
-        if static_mode != "first_peak":
+        if static_mode != "first_peak" and static_mode != "peak_after_jump":
             return
         dynStart = prevIndex + _vba_round(b * (nextIndex - prevIndex))
-        peak_i = find_first_peak(Stroke, prevIndex - 1, dynStart - 1, sign)
+        if static_mode == "first_peak":
+            peak_i = find_first_peak(Stroke, prevIndex - 1, dynStart - 1, sign)
+        else:
+            dynEnd = prevIndex + _vba_round(c * (nextIndex - prevIndex))
+            dynamic_level = abs(float(np.mean(Stroke[dynStart - 1 : dynEnd])))
+            peak_i = find_first_peak(
+                Stroke, prevIndex - 1, dynStart - 1, sign, nextIndex - 1, dynamic_level,
+            )
+            if peak_i is None and dynStart > prevIndex:
+                before_dynamic = np.asarray(Stroke[prevIndex - 1 : dynStart - 1], dtype=float) * sign
+                peak_i = prevIndex - 1 + int(np.argmax(before_dynamic))
+            if peak_i is not None:
+                strokes.append({
+                    "cycle": len(maxStroke) - 1, "step": step_number, "sign": sign,
+                    "edge_i": prevIndex - 1, "end_i": nextIndex - 1,
+                    "dyn_start_i": dynStart - 1, "peak_i": peak_i,
+                })
         if peak_i is not None:
             maxStroke[-1] = Stroke[peak_i]
             maxStrokeTime[-1] = Time[peak_i]
 
     # k = cycle index: cycle k is the stroke between crossing k-1 and crossing k -
     # it reuses j's own numbering rather than counting separately.
+    # step_number counts the steps: it goes up when the speed changes.
     skipped_short_cycles = 0
+    step_number = 0
     for k in range(1, len(negMinTime)):
+        if Speed is not None and k > 1:
+            if Speed[startIndex[k - 1] - 1] != Speed[startIndex[k - 2] - 1]:
+                step_number = step_number + 1
         gap = negMinTime[k] - negMinTime[k - 1]
         gap_threshold = SRV_TIME_GAP_THRESHOLD
         half_period = None
@@ -413,7 +602,7 @@ def Evaluate(
             else:
                 continue
             maxStrokeTime.append(movingTimeRange[index])
-            replace_with_first_peak(startIndex[k - 1], startIndex[k], sign)
+            replace_with_peak(startIndex[k - 1], startIndex[k], sign)
             startdynamicIndex.append(
                 startIndex[k - 1] + _vba_round(b * (startIndex[k] - startIndex[k - 1]))
             )
@@ -484,7 +673,7 @@ def Evaluate(
             else:
                 raise Exception("Endpoint value is exactly zero.")
             maxStrokeTime.append(movingTimeRange[index])
-            replace_with_first_peak(prevIndex, nextIndex, sign)
+            replace_with_peak(prevIndex, nextIndex, sign)
             startdynamicIndex.append(prevIndex + _vba_round(b * (nextIndex - prevIndex)))
             enddynamicIndex.append(prevIndex + _vba_round(c * (nextIndex - prevIndex)))
             startdynamicTime.append(Time[startdynamicIndex[-1] - 1])
@@ -504,6 +693,12 @@ def Evaluate(
             )
         except Exception as e:
             logger.warning("Skipping trailing stroke: %s", e)
+
+    if len(strokes) > 0:
+        use_usual_peak(Time, Stroke, strokes)
+        for stroke in strokes:
+            maxStroke[stroke["cycle"]] = Stroke[stroke["peak_i"]]
+            maxStrokeTime[stroke["cycle"]] = Time[stroke["peak_i"]]
 
     if column == "CoF":
         res_df = pd.DataFrame(

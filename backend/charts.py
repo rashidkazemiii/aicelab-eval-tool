@@ -9,9 +9,8 @@ import io
 import json
 import re
 
+import numpy as np
 import plotly.graph_objects as go
-
-import table_helpers
 
 # Shared marker styling for the 5 evaluation-marker traces that both the
 # Database tab chart and the CoF Analysis chart draw identically.
@@ -53,23 +52,16 @@ def build_saved_test_figure(raw_df, eval_df):
         return None
 
     fig = go.Figure()
-    # Same reasoning as the live CoF Analysis chart (build_cof_figure below):
-    # a saved test can have 100,000+ raw samples, which is both slow to pan/
-    # zoom and, rendered through mo.ui.plotly, large enough to trip marimo's
-    # own output-size limit - decimate before adding either raw-sample trace.
-    # Full resolution is kept around the static CoF points (see
-    # decimate_for_chart), so the static peaks look exactly as measured.
-    static_times = list(eval_df["Static CoF time [s]"].dropna())
-    cof_x, cof_y = decimate_for_chart(raw_df["Time [s]"], raw_df["CoF"], static_times)
+    # Every measured sample is drawn (see signal_for_chart), so a saved test
+    # can be checked stroke by stroke by zooming in.
+    cof_x, cof_y = signal_for_chart(raw_df["Time [s]"], raw_df["CoF"])
     fig.add_trace(go.Scattergl(
         x=cof_x, y=cof_y,
         mode="lines", name="CoF",
         line=dict(color="#2980b9", width=2),
     ))
     if "Filtered CoF" in raw_df.columns:
-        filtered_x, filtered_y = decimate_for_chart(
-            raw_df["Time [s]"], raw_df["Filtered CoF"], static_times
-        )
+        filtered_x, filtered_y = signal_for_chart(raw_df["Time [s]"], raw_df["Filtered CoF"])
         fig.add_trace(go.Scattergl(
             x=filtered_x, y=filtered_y,
             mode="lines", name="Filtered CoF",
@@ -318,55 +310,26 @@ def build_prediction_figures(curve, neighbours):
     return figures[0], figures[1]
 
 
-# A long test can be 100,000+ raw samples, and a chart only a few hundred
-# pixels wide can't show more detail than that anyway - plotting every raw
-# point just makes panning/zooming slow with no visual benefit.
-# decimate_min_max keeps the curve's shape (spikes included) while capping
-# how many points the browser actually has to draw.
-CHART_MAX_POINTS = 12000
-
 # Placeholder text of the hidden marimo text field the chart's "Evaluate
 # with pulse" button writes into (JSON: the per-step offsets in ms plus a
 # click nonce). The iframe's JS finds the field by this placeholder, so
 # app.py must create the field with exactly this text.
 PULSE_EVAL_PLACEHOLDER = "__pulse_eval_request__"
 
-# Around each static CoF point the raw curve is kept at full resolution
-# (every sample within +/- this many seconds), so the static peak is shown
-# exactly as measured rather than through the decimation buckets. The total
-# number of such full-resolution samples is capped at
-# STATIC_WINDOW_MAX_POINTS; with more cycles than fit, the window narrows.
-STATIC_WINDOW_HALF_WIDTH_S = 0.1
-STATIC_WINDOW_MAX_POINTS = 60000
+def signal_for_chart(times, values):
+    """One measured signal for a line trace of the chart: every sample, none
+    left out, so the curve is exact at every zoom level.
 
-
-# Decimal places kept in the chart's line traces. Filtered / offset CoF
-# values carry 15 decimals (~18 characters each in the chart's JSON), which
-# makes a 70,000-point trace over 1 MB on its own. The raw CoF is already
-# rounded to 5 decimals upstream, and 1 kHz time stamps need 3, so this
-# loses nothing visible. Display only - the evaluation never sees these.
-CHART_TIME_DECIMALS = 4
-CHART_COF_DECIMALS = 5
-
-
-def decimate_for_chart(x, y, static_times):
-    """Decimate one raw-sample trace for the chart, keeping full resolution
-    around the static CoF times (an empty list means plain decimation), and
-    round the kept values to CHART_TIME_DECIMALS / CHART_COF_DECIMALS."""
-    out_x, out_y = table_helpers.decimate_keep_windows(
-        x, y, CHART_MAX_POINTS,
-        static_times, STATIC_WINDOW_HALF_WIDTH_S, STATIC_WINDOW_MAX_POINTS,
-    )
-    rounded_x = []
-    for v in out_x:
-        rounded_x.append(round(float(v), CHART_TIME_DECIMALS))
-    rounded_y = []
-    for v in out_y:
-        if v is None or v != v:  # keep NaN gaps as they are
-            rounded_y.append(v)
-        else:
-            rounded_y.append(round(float(v), CHART_COF_DECIMALS))
-    return rounded_x, rounded_y
+    The numbers are given to Plotly as 4-byte numbers (float32), which it
+    packs tightly into the page: a test with 93,000 samples takes about
+    0.5 MB per column. That is exact to about 0.00001 s, far finer than the
+    0.001 s between two samples. Display only - the evaluation never sees
+    these numbers. A value that is not a number (e.g. after a division by
+    zero) becomes a gap in the line."""
+    x = np.array(times, dtype=float)
+    y = np.array(values, dtype=float)
+    y[~np.isfinite(y)] = np.nan
+    return x.astype(np.float32), y.astype(np.float32)
 
 
 def build_cof_figure(df_display, df_proc, cof_eval, step_df, filter_active, speed_pulse=None,
@@ -385,18 +348,11 @@ def build_cof_figure(df_display, df_proc, cof_eval, step_df, filter_active, spee
     else:
         cof_line_color = "#2980b9"
 
-    # Full resolution is kept around the static CoF points (see
-    # decimate_for_chart), so the static peaks look exactly as measured.
-    # Before Evaluate has run there are no static points yet, so this is
-    # plain decimation.
-    static_times = []
-    if cof_eval is not None:
-        static_times = list(cof_eval["cof_res"]["staticCoFTime"])
     # hoverinfo="skip" on the line traces: with 50,000+ curve points the
     # curve would otherwise always be the closest thing to the mouse, and
     # the markers' hover boxes would hardly ever show. Only the marker
     # traces react to the mouse.
-    cof_x, cof_y = decimate_for_chart(df_display["Zeit"], df_display["CoF"], static_times)
+    cof_x, cof_y = signal_for_chart(df_display["Zeit"], df_display["CoF"])
     fig.add_trace(go.Scattergl(
         x=cof_x, y=cof_y,
         mode="lines", name="CoF",
@@ -404,9 +360,7 @@ def build_cof_figure(df_display, df_proc, cof_eval, step_df, filter_active, spee
         hoverinfo="skip",
     ))
     if filter_active:
-        filtered_x, filtered_y = decimate_for_chart(
-            df_proc["Zeit"], df_proc["CoF"], static_times
-        )
+        filtered_x, filtered_y = signal_for_chart(df_proc["Zeit"], df_proc["CoF"])
         fig.add_trace(go.Scattergl(
             x=filtered_x, y=filtered_y,
             mode="lines", name="Filtered CoF",
@@ -414,9 +368,7 @@ def build_cof_figure(df_display, df_proc, cof_eval, step_df, filter_active, spee
             hoverinfo="skip",
         ))
 
-    # Evaluation markers - always a small number of points (a few hundred at
-    # most, one per detected cycle), so decimation is not needed here - only
-    # the raw-sample line traces above are big enough to matter.
+    # Evaluation markers: one point per detected cycle.
     if zero_crossings is not None:
         zc = zero_crossings["Min Zeit"]
         add_cof_marker_trace(fig, zc, [0] * len(zc), "zero_crossing", "Zero crossings")
@@ -472,7 +424,7 @@ def build_cof_figure(df_display, df_proc, cof_eval, step_df, filter_active, spee
     return fig
 
 
-def figure_to_zoom_iframe_html(fig, zoom_key="default"):
+def figure_to_zoom_iframe_html(fig, zoom_key="default", pulse_key=None, pulse_boxes=None):
     """Wrap `fig` in a self-contained <iframe> tag with persistent x-zoom.
 
     The Y-axis is fixedrange (locked against manual drag/scroll) but is NOT
@@ -497,6 +449,13 @@ def figure_to_zoom_iframe_html(fig, zoom_key="default"):
     Callers must pass a key that changes whenever the underlying dataset does
     (e.g. the test id), so a genuinely different chart starts back at
     autorange instead of inheriting a stale window.
+
+    `pulse_boxes` is what the pulse boxes show at first: {"offsets_ms":
+    {step index: ms}, "reversed": [step index, ...]}, the numbers saved with
+    a loaded test, or the best position the app found (speed_pulse.py's
+    "best_boxes"). None = all 0 and nothing reversed. From then on the
+    browser keeps what is typed, under `pulse_key` (None = the same as
+    zoom_key); a new key fills the boxes from `pulse_boxes` again.
     """
     # CDN URL is pinned to the installed plotly version (avoids version mismatch).
     buf = io.StringIO()
@@ -511,6 +470,18 @@ def figure_to_zoom_iframe_html(fig, zoom_key="default"):
     data_json = json.dumps(fig_dict["data"])
     layout_json = json.dumps(fig_dict["layout"])
     zoom_key_json = json.dumps(str(zoom_key))
+    if pulse_key is None:
+        pulse_key = zoom_key
+    pulse_key_json = json.dumps(str(pulse_key))
+    start_offsets = {}
+    start_reversed = {}
+    if pulse_boxes is not None:
+        for step_index in pulse_boxes["offsets_ms"]:
+            start_offsets[str(step_index)] = pulse_boxes["offsets_ms"][step_index]
+        for step_index in pulse_boxes["reversed"]:
+            start_reversed[str(step_index)] = True
+    start_offsets_json = json.dumps(start_offsets)
+    start_reversed_json = json.dumps(start_reversed)
     pulse_eval_placeholder_json = json.dumps(PULSE_EVAL_PLACEHOLDER)
 
     iframe_html = f"""<!DOCTYPE html>
@@ -531,7 +502,7 @@ body{{margin:0;overflow:hidden;font-family:system-ui,sans-serif;background:trans
 #pulse-title{{font-weight:700;font-size:10.5px;letter-spacing:.8px;
   text-transform:uppercase;color:#7a8390;white-space:nowrap;margin-bottom:6px}}
 #pulse-row{{display:flex;align-items:center;flex-wrap:wrap;gap:6px 8px;font-size:11.5px;color:#555}}
-#pulse-row label{{display:grid;grid-template-columns:132px 62px;align-items:center;gap:6px;
+#pulse-row label{{display:grid;grid-template-columns:132px 62px 26px;align-items:center;gap:6px;
   padding:2px 6px 2px 8px;background:#fff;border:1px solid #dfe3e8;border-radius:5px;white-space:nowrap}}
 #pulse-row label span{{color:#444;overflow:hidden;text-overflow:ellipsis}}
 #pulse-row label b{{font-weight:600;color:#1f2a40;margin-right:4px}}
@@ -541,6 +512,16 @@ body{{margin:0;overflow:hidden;font-family:system-ui,sans-serif;background:trans
 #pulse-row button{{height:26px;padding:0 12px;font-size:11.5px;font-weight:600;color:#fff;background:#1f2a40;
   border:1px solid #1f2a40;border-radius:5px;cursor:pointer;white-space:nowrap}}
 #pulse-row button:hover{{background:#16202f}}
+/* The small "Reverse" button in each step's box: grey when off, blue when
+   the step's pulse is reversed. */
+#pulse-row button.rev{{width:26px;height:22px;padding:0;font-size:14px;font-weight:400;
+  color:#7a8390;background:#fff;border:1px solid #cfd5dc;border-radius:3px}}
+#pulse-row button.rev:hover{{background:#eef1f4}}
+#pulse-row button.rev.on{{color:#fff;background:#2980b9;border-color:#2980b9}}
+#pulse-row button.rev:disabled{{opacity:.4;cursor:default}}
+/* "Reverse all": the same look as the small buttons, with a text. */
+#pulse-row button#pulse-reverse-all{{color:#1f2a40;background:#fff;border-color:#cfd5dc}}
+#pulse-row button#pulse-reverse-all:hover{{background:#eef1f4}}
 </style>
 <script src="{cdn}"></script>
 </head><body>
@@ -644,10 +625,41 @@ function setupPulseOffset() {{
   card.style.display = "block";
 
   var originalX = Array.prototype.slice.call(trace.x);
+  var originalY = Array.prototype.slice.call(trace.y);
+  // Kept per file (PULSE_KEY), so the offsets typed for one file are not
+  // used for the next one (e.g. when reviewing test after test). They
+  // start with START_OFFSETS: the best position the app found, or for a
+  // test loaded from the database (a new key at every load) the numbers
+  // saved with it.
   var offsets; try {{
     window.parent.__cofPulseOffsetsMs = window.parent.__cofPulseOffsetsMs || {{}};
-    offsets = window.parent.__cofPulseOffsetsMs;
-  }} catch(e) {{ offsets = {{}}; }}
+    window.parent.__cofPulseOffsetsMs[PULSE_KEY] = window.parent.__cofPulseOffsetsMs[PULSE_KEY] || START_OFFSETS;
+    offsets = window.parent.__cofPulseOffsetsMs[PULSE_KEY];
+  }} catch(e) {{ offsets = START_OFFSETS; }}
+  // The steps whose pulse is reversed (step index -> true), kept and
+  // started the same way.
+  var reversed; try {{
+    window.parent.__cofPulseReversed = window.parent.__cofPulseReversed || {{}};
+    window.parent.__cofPulseReversed[PULSE_KEY] = window.parent.__cofPulseReversed[PULSE_KEY] || START_REVERSED;
+    reversed = window.parent.__cofPulseReversed[PULSE_KEY];
+  }} catch(e) {{ reversed = START_REVERSED; }}
+
+  function shownY() {{
+    var out = new Array(originalY.length);
+    for (var i = 0; i < originalY.length; i++) {{
+      if (originalY[i] === null || originalY[i] === undefined) {{ out[i] = null; }}
+      else if (reversed[pointStep[i]]) {{ out[i] = -originalY[i]; }}
+      else {{ out[i] = originalY[i]; }}
+    }}
+    return out;
+  }}
+  function reversedList() {{
+    var list = [];
+    for (var key in reversed) {{
+      if (reversed[key]) {{ list.push(Number(key)); }}
+    }}
+    return list;
+  }}
 
   function offsetFor(stepIndex) {{
     var ms = Number(offsets[stepIndex]);
@@ -662,6 +674,24 @@ function setupPulseOffset() {{
     }}
     return out;
   }}
+
+  // Turns one step's pulse upside down, or back again. Only the button and
+  // the saved state change here - the caller redraws the pulse.
+  function toggleReversed(button) {{
+    var stepIndex = button.dataset.stepIndex;
+    if (reversed[stepIndex]) {{
+      delete reversed[stepIndex];
+      button.classList.remove("on");
+    }} else {{
+      reversed[stepIndex] = true;
+      button.classList.add("on");
+    }}
+  }}
+  function redrawPulse() {{
+    Plotly.restyle("c", {{ y: [shownY()] }}, [pulseIndex]);
+  }}
+  // Every step's Reverse button, for "Reverse all"
+  var revButtons = [];
 
   for (var s = 0; s < steps.length; s++) {{
     var label = document.createElement("label");
@@ -683,16 +713,47 @@ function setupPulseOffset() {{
       try {{ offsets[ev.target.dataset.stepIndex] = ms; }} catch(e) {{}}
       Plotly.restyle("c", {{ x: [shiftedX()] }}, [pulseIndex]);
     }});
-    // A noisy step (too many zero crossings in one stroke) is crossed out:
+    // "Reverse": turns this step's pulse upside down (rising edges become
+    // falling edges), for when it was drawn the wrong way round.
+    // \\u21c5 is the up-and-down arrow.
+    var revButton = document.createElement("button");
+    revButton.type = "button";
+    revButton.className = "rev";
+    revButton.textContent = "\\u21c5";
+    revButton.title = "Reverse the pulse in this step (rising <-> falling edge)";
+    revButton.dataset.stepIndex = steps[s].index;
+    if (reversed[steps[s].index]) {{ revButton.classList.add("on"); }}
+    revButton.addEventListener("click", function(ev) {{
+      toggleReversed(ev.currentTarget);
+      redrawPulse();
+    }});
+    revButtons.push(revButton);
+    // A noisy step (the pulse fits nowhere) is crossed out:
     // its pulse is not drawn and Evaluate with pulse leaves it out.
     if (steps[s].noisy) {{
       text.style.textDecoration = "line-through";
       text.style.color = "#c0392b";
       box.disabled = true;
-      label.title = "Too many zero crossings in one stroke - skipped by Evaluate with pulse";
+      revButton.disabled = true;
+      label.title = "No clear up and down of the CoF in this step - left out by Evaluate with pulse";
     }}
-    label.appendChild(text); label.appendChild(box); row.appendChild(label);
+    label.appendChild(text); label.appendChild(box); label.appendChild(revButton);
+    row.appendChild(label);
   }}
+  // "Reverse all": one click on every step's Reverse button (not the
+  // crossed-out steps, which have no pulse). A second click undoes it.
+  var reverseAllButton = document.createElement("button");
+  reverseAllButton.type = "button";
+  reverseAllButton.id = "pulse-reverse-all";
+  reverseAllButton.textContent = "\\u21c5 Reverse all";
+  reverseAllButton.title = "Reverse the pulse in every step (click again to undo)";
+  reverseAllButton.addEventListener("click", function() {{
+    for (var b = 0; b < revButtons.length; b++) {{
+      if (!revButtons[b].disabled) {{ toggleReversed(revButtons[b]); }}
+    }}
+    redrawPulse();
+  }});
+  row.appendChild(reverseAllButton);
   // "Evaluate with pulse": hands the current offsets to Python by writing
   // them into a hidden marimo text field, using marimo's own
   // "marimo-value-input" event (the same one its widgets use). Python
@@ -704,14 +765,21 @@ function setupPulseOffset() {{
   pulseButton.id = "pulse-eval";
   pulseButton.textContent = "Evaluate with pulse";
   pulseButton.addEventListener("click", function() {{
-    pushToMarimo(PULSE_EVAL_PLACEHOLDER, {{ offsets_ms: offsets, nonce: Date.now() }});
+    pushToMarimo(PULSE_EVAL_PLACEHOLDER, {{
+      offsets_ms: offsets, reversed: reversedList(), pulse_key: PULSE_KEY, nonce: Date.now()
+    }});
   }});
   row.appendChild(pulseButton);
-  // Apply the saved offsets to the initial data before the first draw.
+  // Apply the saved offsets and reversed steps to the initial data before
+  // the first draw.
   trace.x = shiftedX();
+  trace.y = shownY();
 }}
 
 var PULSE_EVAL_PLACEHOLDER = {pulse_eval_placeholder_json};
+var PULSE_KEY = {pulse_key_json};
+var START_OFFSETS = {start_offsets_json};
+var START_REVERSED = {start_reversed_json};
 
 // Hands a JSON value to Python through a hidden marimo text field (found by
 // its placeholder) using marimo's own "marimo-value-input" event - the same

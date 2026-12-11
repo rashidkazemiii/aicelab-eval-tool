@@ -139,10 +139,12 @@ def detect_raw_data_settings(raw_text: str):
       "RK OFT Rechts" and "Belastung".
     - Step data: "Versuch mit Stufen" Ja/Nein, the line with
       "Startzeit [s]" and "Drehzahl [U/min]", and the "Stufe ..." lines
-      below it. The steps start at the slowest speed before the fastest one,
-      so the warm-up steps at the start (e.g. 120 U/min at 10 N, then at the
-      test load) are left out; steps of no length (two steps starting at
-      the same time) are left out too. They end at the last "Stufe" line.
+      below it. The warm-up at the start - the first steps, all at one
+      speed (e.g. 0-60 s at 120 U/min: the load is put on and the ice is
+      smoothed) - is left out, so the data, the offset and the evaluation
+      start at the first step with another speed. Steps of no length (two
+      steps starting at the same time) are left out too. They end at the
+      last "Stufe" line.
     """
     lines = raw_text.splitlines()
     settings = {"stop_main_row": "0"}
@@ -233,16 +235,19 @@ def detect_raw_data_settings(raw_text: str):
     first = 0
     while first < len(steps) - 1 and steps[first + 1][1] <= steps[first][1]:
         first = first + 1
-    # The fastest step, then the slowest one up to it
-    fastest = first
-    for k in range(first, len(steps)):
-        if steps[k][2] > steps[fastest][2]:
-            fastest = k
-    slowest = first
-    for k in range(first, fastest + 1):
-        if steps[k][2] < steps[slowest][2]:
-            slowest = k
-    settings["start_step_row"] = str(steps[slowest][0])
+    # The warm-up: the first steps, all at the same speed (load application
+    # and ice smoothing, e.g. 0-60 s at 120 U/min). The test starts at the
+    # first step with another speed. When every step has the same speed,
+    # there is no warm-up to leave out.
+    start = first
+    while start < len(steps) and steps[start][2] == steps[first][2]:
+        start = start + 1
+    if start == len(steps):
+        start = first
+    # A step of no length right there: the next one starts at the same time
+    while start < len(steps) - 1 and steps[start + 1][1] <= steps[start][1]:
+        start = start + 1
+    settings["start_step_row"] = str(steps[start][0])
     settings["end_step_row"] = str(steps[-1][0])
     return settings, problems
 

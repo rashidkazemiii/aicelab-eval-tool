@@ -3,8 +3,8 @@ a user would click through on the Analysis tab, and save each result.
 
 For one file the steps are:
   read (Raw Data settings) -> CoF -> Offset ON -> Filter -> Find zeros
-  -> speed pulse (pulse offset 0 ms) -> Evaluate with pulse -> statistics
-  -> Save.
+  -> speed pulse, moved to its best position -> Evaluate with pulse
+  -> statistics -> Save.
 
 The settings (Raw Data rows/columns, Filter pts, Static %, Dyn min/max %)
 are taken once, when the batch is started, and used for every file.
@@ -77,9 +77,7 @@ def evaluate_file(raw_text, raw_params, filter_params, eval_params):
     if pulse is None:
         raise Exception("could not build the speed pulse")
 
-    cof_eval = pipeline.compute_pulse_evaluation(df_display, pulse["edges"], eval_params)
-    if cof_eval is None:
-        raise Exception("Evaluate with pulse found no cycles")
+    cof_eval = evaluate_best_position(df_display, pulse, eval_params)
     stats_result = pipeline.compute_stats(cof_eval, df_display, step_df)
     plus_minus_result = pipeline.compute_plus_minus_stats(cof_eval, df_display, step_df, stats_result)
 
@@ -92,6 +90,41 @@ def evaluate_file(raw_text, raw_params, filter_params, eval_params):
         "plus_minus_result": plus_minus_result,
         "step_df": step_df,
         "stroke_mm": data_loader.read_stroke_mm(raw_text),
+    }
+
+
+def evaluate_best_position(df_display, pulse, eval_params):
+    """Evaluate with pulse, with the pulse at the best position the app
+    found for it. Raises when there are no cycles."""
+    boxes = pulse["best_boxes"]
+    edges = speed_pulse.move_edges(pulse["edges"], boxes)
+    cof_eval = pipeline.compute_pulse_evaluation(df_display, edges, eval_params, boxes)
+    if cof_eval is None:
+        raise Exception("Evaluate with pulse found no cycles")
+    return cof_eval
+
+
+def evaluate_saved_test(test_id):
+    """Evaluate a test from the database again, from its saved signal and
+    with its own settings: the pulse at its best position and the static CoF
+    as the first peak after the jump. Nothing is saved here. Returns
+    {"cof_eval", "stats_result", "plus_minus_result", "step_df"}, what
+    database.replace_evaluation needs. Raises on any error."""
+    saved = database.load_test_for_analysis(test_id, with_pulse_boxes=False)
+    df_display = saved["df_display"]
+    step_df = saved["step_df"]
+    pulse = speed_pulse.build_speed_pulse(
+        df_display, step_df, pipeline.compute_zero_crossings(saved["df_proc"]),
+    )
+    if pulse is None:
+        raise Exception("no steps with Drehzahl, so there is no speed pulse")
+    cof_eval = evaluate_best_position(df_display, pulse, saved["eval_params"])
+    stats_result = pipeline.compute_stats(cof_eval, df_display, step_df)
+    return {
+        "cof_eval": cof_eval,
+        "stats_result": stats_result,
+        "plus_minus_result": pipeline.compute_plus_minus_stats(cof_eval, df_display, step_df, stats_result),
+        "step_df": step_df,
     }
 
 
@@ -117,24 +150,37 @@ def run_one(plan, name, overwrite):
 
     try:
         raw_text = plan["contents"][name].decode("latin-1")
+        # Every test has its own load correction. A test saved before keeps
+        # the one it was saved with; a new file gets the Load correction box.
+        raw_params = dict(plan["raw_params"])
+        if existing is not None and existing.load_correction is not None:
+            raw_params["nlc"] = database.load_correction_to_text(existing.load_correction)
         result = evaluate_file(
             raw_text,
-            plan["raw_params"], plan["filter_params"], plan["eval_params"],
+            raw_params, plan["filter_params"], plan["eval_params"],
         )
-        # The information typed in for the old copy moves to the new one.
+        # The information typed in for the old copy moves to the new one,
+        # with its id and who reviewed it. save_full_evaluation replaces the
+        # old copy in one go: if saving fails, the old test is still there.
         old_info = None
+        old_id = None
+        old_marks = {}
         if existing is not None:
-            old_info = database.get_info_values(existing.id)
-            database.delete_test(existing.id)
+            old_id = existing.id
+            old_info = database.get_info_values(old_id)
+            old_marks = database.get_review_marks(old_id)
         test_id = database.save_full_evaluation(
             name, plan["filter_params"], plan["eval_params"],
             result["df_display"], result["df_proc"], result["filter_active"],
             result["cof_eval"], result["stats_result"],
             step_df=result["step_df"],
             plus_minus_result=result["plus_minus_result"],
+            test_id=old_id,
+            load_correction=database.load_correction_from_text(raw_params.get("nlc")),
         )
         if old_info is not None:
             database.save_info_values(test_id, old_info)
+            database.set_review_marks(test_id, old_marks)
         details = database.get_test_details(test_id)
         # The stroke comes from the file, so the file's value wins.
         if result["stroke_mm"] is not None:

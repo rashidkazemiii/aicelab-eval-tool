@@ -341,7 +341,14 @@ def _(db_mod, info_fields, mo):
         """One box per information column, one per row, filled with `values`
         ({column id: value}). The sample and a few others are chosen from a
         list, the rest are text boxes. `.value` gives {column key: typed
-        text}."""
+        text}. When "CoF reviewed" or "Parameters reviewed" is among the
+        columns, a box for the reviewer's name comes after them (key
+        info_fields.REVIEWER_KEY). It starts empty: a name already stored
+        stays with its answer, this one is for a new answer."""
+        _last_reviewed_key = None
+        for _column in columns:
+            if _column["field"] == "cof_reviewed" or _column["field"] == "params_reviewed":
+                _last_reviewed_key = _column["key"]
         _samples = {}
         for _sample in db_mod.list_samples():
             _samples[_sample["name"]] = _sample["name"]
@@ -365,6 +372,12 @@ def _(db_mod, info_fields, mo):
                     value=info_fields.value_as_text(_value), full_width=True,
                 )
             _rows.append((_label, "{" + _column["key"] + "}", _unit))
+            if _column["key"] == _last_reviewed_key:
+                _boxes[info_fields.REVIEWER_KEY] = mo.ui.text(placeholder="Name", full_width=True)
+                _rows.append((
+                    "Reviewed by", "{" + info_fields.REVIEWER_KEY + "}",
+                    "Needed when you change an answer above",
+                ))
         return mo.Html(form_rows_html(_rows)).batch(**_boxes)
 
     def choice_box(choices, value):
@@ -808,6 +821,8 @@ def _(
     # here, the way its own button does, and a step already done is not
     # repeated. The next cell evaluates once these have finished. A test
     # loaded from the Database tab brings its own results of these steps along.
+    # "pulse_key" tells which pulse the offsets were typed for (see the cell
+    # that builds the pulse).
     import json as _json
     _request = None
     if pulse_eval_field.value:
@@ -839,6 +854,8 @@ def _(
                     set_zeros_file_id(parsed_file_id)
             set_pulse_click({
                 "offsets_ms": _request.get("offsets_ms", {}),
+                "reversed": _request.get("reversed", []),
+                "pulse_key": _request.get("pulse_key"),
                 "params": eval_fields.value,
                 "file_id": parsed_file_id,
                 "nonce": _request.get("nonce"),
@@ -862,6 +879,8 @@ def _(
     mo,
     parsed_file_id,
     pulse,
+    pulse_boxes,
+    pulse_key,
     set_eval_mode,
     set_pulse_click,
     set_pulse_eval_request,
@@ -892,16 +911,33 @@ def _(
                     "**Not evaluated:** no speed pulse or zero crossings for this file."
                 ), kind="warn"))
             else:
-                _offsets_s = {}
-                for _key, _ms in _click["offsets_ms"].items():
-                    try:
-                        _offsets_s[int(_key)] = float(_ms) / 1000.0
-                    except (ValueError, TypeError):
-                        pass
+                if _click["pulse_key"] == pulse_key:
+                    # The numbers in the chart's boxes
+                    _offsets_ms = {}
+                    for _key, _ms in _click["offsets_ms"].items():
+                        try:
+                            _offsets_ms[int(_key)] = float(_ms)
+                        except (ValueError, TypeError):
+                            pass
+                    # The steps whose "Reverse" button is on in the chart
+                    _reversed_steps = []
+                    for _key in _click.get("reversed", []):
+                        try:
+                            _reversed_steps.append(int(_key))
+                        except (ValueError, TypeError):
+                            pass
+                    _boxes = {"offsets_ms": _offsets_ms, "reversed": _reversed_steps}
+                else:
+                    # Clicked before Find zeros was done: the pulse has been
+                    # placed new since then, so its best position is used.
+                    _boxes = pulse_boxes
                 set_pulse_eval_request({
-                    "edges": speed_pulse.shift_edges(pulse["edges"], _offsets_s),
+                    "edges": speed_pulse.move_edges(pulse["edges"], _boxes),
                     "params": _click["params"],
                     "file_id": _click["file_id"],
+                    # Saved with the test, so the boxes show them again
+                    # when it is loaded.
+                    "pulse_boxes": _boxes,
                 })
                 set_eval_mode("pulse")
     return
@@ -914,12 +950,12 @@ def _(df_display, get_pulse_eval_request, mo, parsed_file_id, pipeline, set_resu
     if _request is not None and _request["file_id"] == parsed_file_id and df_display is not None:
         try:
             cof_eval_pulse = pipeline.compute_pulse_evaluation(
-                df_display, _request["edges"], _request["params"]
+                df_display, _request["edges"], _request["params"], _request["pulse_boxes"]
             )
             if cof_eval_pulse is not None:
                 _msg = (
                     f"**Evaluated with pulse:** {len(cof_eval_pulse['cof_res']):,} cycles "
-                    "(cycle boundaries = pulse edges, static = first peak up to Dyn min)."
+                    "(cycle boundaries = pulse edges, static = first peak after the jump)."
                 )
                 _skipped_names = []
                 for _step_index in cof_eval_pulse["skipped_steps"]:
@@ -929,7 +965,7 @@ def _(df_display, get_pulse_eval_request, mo, parsed_file_id, pipeline, set_resu
                     )
                 if len(_skipped_names) > 0:
                     _msg += (
-                        " Skipped (too many zero crossings in one stroke): "
+                        " Left out (no clear up and down of the CoF there): "
                         + ", ".join(_skipped_names) + "."
                     )
                 set_results_status_msg(mo.callout(mo.md(_msg), kind="success"))
@@ -1045,9 +1081,11 @@ def _(
     active_filter_params,
     analysis_file_name,
     cof_eval,
+    committed_params,
     db_mod,
     df_display,
     df_proc,
+    get_review,
     info_fields,
     mo,
     overwrite_btn,
@@ -1072,11 +1110,29 @@ def _(
         _have_eval_results = cof_eval is not None and stats_result is not None
         _have_file_and_data = analysis_file_name is not None and df_display is not None
         _typed = info_fields.read_typed_values(db_mod.list_info_columns(), save_info_form.value)
+        # Who reviewed it, for "CoF reviewed" / "Parameters reviewed": the
+        # name typed in the form, else the name this file is being reviewed
+        # with right now.
+        _reviewer = info_fields.typed_reviewer(save_info_form.value)
+        _review = get_review()
+        if _reviewer == "" and _review is not None and _review["file_name"] == analysis_file_name:
+            _reviewer = _review["reviewer"]
+        _old_id = None
+        if analysis_file_name is not None:
+            _old_test = db_mod.find_existing_test(analysis_file_name)
+            if _old_test is not None:
+                _old_id = _old_test.id
+        _review_marks, _no_name = db_mod.review_marks_for(_old_id, _typed["values"], _reviewer)
         if not _have_eval_results or not _have_file_and_data:
             set_save_msg(mo.callout(mo.md("Evaluate the file first, then save it."), kind="warn"))
         elif len(_typed["not_numbers"]) > 0:
             set_save_msg(mo.callout(mo.md(
                 f"**Not saved:** {', '.join(_typed['not_numbers'])} must be a number."
+            ), kind="warn"))
+        elif len(_no_name) > 0:
+            set_save_msg(mo.callout(mo.md(
+                f"**Not saved: who reviewed it?** You answered **{' and '.join(_no_name)}**, so type "
+                "the name in the box **Reviewed by** and click **Save to database** again."
             ), kind="warn"))
         elif save_btn.value and len(_typed["empty"]) > 0:
             set_save_msg(mo.callout(mo.vstack([
@@ -1099,15 +1155,29 @@ def _(
                 ], gap=1), kind="warn"))
             else:
                 try:
-                    if _existing is not None:
-                        db_mod.delete_test(_existing.id)
+                    # The load correction the CoF was calculated with: the
+                    # Raw Data box for an uploaded file, the saved one for a
+                    # test loaded from the database (its CoF is not
+                    # calculated again).
+                    if committed_params is not None:
+                        _load_correction = db_mod.load_correction_from_text(committed_params.get("nlc"))
+                    elif _existing is not None:
+                        _load_correction = _existing.load_correction
+                    else:
+                        _load_correction = None
+                    # A test saved again keeps its id (_old_id) and who
+                    # reviewed it (_review_marks, see above). The old copy is
+                    # replaced by save_full_evaluation in one go: if saving
+                    # fails, the old test is still there.
                     _filter_active = pipeline.is_filter_active(active_filter_params, df_proc)
                     _test_id = db_mod.save_full_evaluation(
                         analysis_file_name, active_filter_params, active_eval_params,
                         df_display, df_proc, _filter_active, cof_eval, stats_result,
                         step_df=step_df, plus_minus_result=plus_minus_result,
+                        test_id=_old_id, load_correction=_load_correction,
                     )
                     db_mod.save_info_values(_test_id, _typed["values"])
+                    db_mod.set_review_marks(_test_id, _review_marks)
                     set_save_msg(mo.callout(mo.md(f"Saved as test **#{_test_id}**."), kind="success"))
                     # Makes the Database tab's table re-read the database.
                     set_tests_version(_test_id)
@@ -1148,51 +1218,68 @@ def _(mo):
 def _(
     ANALYSIS_TAB,
     db_mod,
-    db_selected_ids,
-    get_box_values,
-    load_to_analysis_btn,
     mo,
     set_active_tab,
     set_box_values,
     set_eval_mode,
     set_loaded_test,
+    set_offset,
     set_results_status_msg,
 ):
-    # Bring the ticked saved test back into the Analysis tab, so it can be
-    # re-evaluated and re-saved.
-    if load_to_analysis_btn.value:
-        _ids = db_selected_ids
-        if len(_ids) == 1:
-            _loaded = db_mod.load_test_for_analysis(_ids[0])
-            if _loaded is None:
-                set_results_status_msg(mo.callout(mo.md(f"Test #{_ids[0]} not found."), kind="warn"))
+    # This cell must not READ any state that open_in_analysis changes (no
+    # get_...() in here): marimo would then make this cell again after each
+    # load, and with it every cell that uses open_in_analysis - while the
+    # button that started the load still counts as clicked, so the load
+    # would start again, and again. That is why the box values are changed
+    # with an "update" function (next_box_values) instead of get_box_values.
+    def open_in_analysis(test_id, message):
+        """Bring a saved test into the Analysis tab, so it can be
+        re-evaluated and re-saved, and switch to that tab. `message` is
+        shown above the chart. Used by "Load into Analysis" on the Database
+        tab and by the Review tab."""
+        _loaded = db_mod.load_test_for_analysis(test_id)
+        if _loaded is None:
+            set_results_status_msg(mo.callout(mo.md(f"Test #{test_id} not found."), kind="warn"))
+            return
+        set_loaded_test(_loaded)
+        # Every saved test was saved with the offset applied (the
+        # stored CoF has an average of 0), so the badge shows ON.
+        set_offset(True)
+        # Show the parameters the saved evaluation was made with, so
+        # the boxes match what is on the chart. A test saved without
+        # a filter shows 1, which is "filter off".
+        if _loaded["filter_params"] is not None:
+            _filter_points = _loaded["filter_params"]["filter_points"]
+        else:
+            _filter_points = "1"
+        def next_box_values(previous_boxes):
+            # marimo calls this with the boxes' values before this load
+            if previous_boxes is None:
+                generation = 1
             else:
-                set_loaded_test(_loaded)
-                # Show the parameters the saved evaluation was made with, so
-                # the boxes match what is on the chart. A test saved without
-                # a filter shows 1, which is "filter off".
-                if _loaded["filter_params"] is not None:
-                    _filter_points = _loaded["filter_params"]["filter_points"]
-                else:
-                    _filter_points = "1"
-                _previous_boxes = get_box_values()
-                if _previous_boxes is None:
-                    _generation = 1
-                else:
-                    _generation = _previous_boxes["generation"] + 1
-                set_box_values({
-                    "generation": _generation,
-                    "filter_points": _filter_points,
-                    "static_range": _loaded["eval_params"]["static_range"],
-                    "dyn_min": _loaded["eval_params"]["dyn_min"],
-                    "dyn_max": _loaded["eval_params"]["dyn_max"],
-                })
-                set_eval_mode("saved")
-                set_active_tab(ANALYSIS_TAB)
-                set_results_status_msg(mo.callout(mo.md(
-                    f"Loaded test **#{_ids[0]}** (**{_loaded['file_name']}**) from the Database tab."
-                    " Uploading a file and clicking Calculate goes back to the uploaded file."
-                ), kind="info"))
+                generation = previous_boxes["generation"] + 1
+            return {
+                "generation": generation,
+                "filter_points": _filter_points,
+                "static_range": _loaded["eval_params"]["static_range"],
+                "dyn_min": _loaded["eval_params"]["dyn_min"],
+                "dyn_max": _loaded["eval_params"]["dyn_max"],
+            }
+        set_box_values(next_box_values)
+        set_eval_mode("saved")
+        set_active_tab(ANALYSIS_TAB)
+        set_results_status_msg(mo.callout(mo.md(message), kind="info"))
+    return (open_in_analysis,)
+
+
+@app.cell
+def _(db_selected_ids, db_selected_name, load_to_analysis_btn, open_in_analysis):
+    if load_to_analysis_btn.value:
+        if len(db_selected_ids) == 1:
+            open_in_analysis(db_selected_ids[0], (
+                f"Loaded test **{db_selected_name}** from the Database tab."
+                " Uploading a file and clicking Calculate goes back to the uploaded file."
+            ))
     return
 
 
@@ -1318,23 +1405,47 @@ def _(db_mod, get_shown_test_id, mo, pipeline, results_table):
 
 
 @app.cell
-def _(df_display, speed_pulse, step_df, zero_crossings):
+def _(df_display, get_loaded_test, get_zeros_file_id, parsed_file_id, speed_pulse, step_df, zero_crossings):
     # Nominal-speed square wave (30/Drehzahl s per half-stroke), anchored per
     # step on the first zero crossing Find zeros found there. Before Find
     # zeros it starts at each step's Startzeit instead, so it is visible as
-    # soon as a file with steps is parsed. The found crossings also mark the
-    # noisy steps (too many zeros in one stroke) that Evaluate with pulse
-    # leaves out. The "Pulse offset" boxes live inside the chart iframe and
-    # shift the trace in the browser only.
+    # soon as a file with steps is parsed. The "Pulse offset" boxes live
+    # inside the chart iframe and shift the trace in the browser only.
+    # pulse_boxes is what they show at first: after Find zeros, how far the
+    # pulse has to be moved to its best position.
+    # A test loaded from the Database tab brings the edges of its saved
+    # pulse instead of zero crossings (until Find zeros is clicked). These
+    # are already moved by the offsets saved with it, so the pulse is built
+    # without them (see build_speed_pulse) and the boxes show the saved
+    # numbers.
+    # pulse_key names this pulse: the browser keeps what is typed in the
+    # boxes as long as the key stays the same, and fills them from
+    # pulse_boxes again when it changes.
+    _loaded = get_loaded_test()
+    _saved_offsets_ms = None
+    if _loaded is not None and get_zeros_file_id() != parsed_file_id:
+        if _loaded["cof_eval"]["pulse_boxes"] is not None:
+            _saved_offsets_ms = _loaded["cof_eval"]["pulse_boxes"]["offsets_ms"]
     if df_display is None:
         pulse = None
     else:
-        pulse = speed_pulse.build_speed_pulse(df_display, step_df, zero_crossings)
-    return (pulse,)
+        pulse = speed_pulse.build_speed_pulse(df_display, step_df, zero_crossings, _saved_offsets_ms)
+
+    pulse_boxes = None
+    pulse_key = "live"
+    if parsed_file_id:
+        pulse_key = f"live-{parsed_file_id[0]}"
+    if _saved_offsets_ms is not None:
+        pulse_boxes = _loaded["cof_eval"]["pulse_boxes"]
+        pulse_key = f"{pulse_key}-{_loaded['load_id']}"
+    elif pulse is not None:
+        pulse_boxes = pulse["best_boxes"]
+        pulse_key = f"{pulse_key}-{pulse['edges']['time'].iloc[0]}-{pulse_boxes}"
+    return pulse, pulse_boxes, pulse_key
 
 
 @app.cell
-def _(active_filter_params, charts, cof_eval, df_display, df_proc, mo, parsed_file_id, pipeline, pulse, step_df, zero_crossings):
+def _(active_filter_params, charts, cof_eval, df_display, df_proc, mo, parsed_file_id, pipeline, pulse, pulse_boxes, pulse_key, step_df, zero_crossings):
     if df_display is None:
         cof_chart = mo.Html(
             '<div style="height:360px;display:flex;align-items:center;justify-content:center;'
@@ -1357,7 +1468,9 @@ def _(active_filter_params, charts, cof_eval, df_display, df_proc, mo, parsed_fi
                      f'Showing: <strong>{_fname}</strong></p>'),
             # Keyed by file, so the remembered x-zoom / y-range of one file
             # is never applied to the next one.
-            mo.Html(charts.figure_to_zoom_iframe_html(_fig, zoom_key=f"live-{_fname}")),
+            mo.Html(charts.figure_to_zoom_iframe_html(
+                _fig, zoom_key=f"live-{_fname}", pulse_key=pulse_key, pulse_boxes=pulse_boxes,
+            )),
         ], gap=0)
     return (cof_chart,)
 
@@ -1540,8 +1653,9 @@ def _(has_step_checkbox, mo, PANEL_STYLE, raw_mode_radio, settings_store):
             + _group_close
             + '<p style="margin:0;font-size:0.8rem;color:#555">The rows and columns are read from '
             'the words in each file (Stufe, Startzeit, Drehzahl, Zeit, RK OFT Links / Rechts, '
-            'Belastung) when you click <b>Calculate</b>, and for every file in Batch. The steps '
-            'start at the slowest speed before the fastest one, so the warm-up steps are left out.</p>'
+            'Belastung) when you click <b>Calculate</b>, and for every file in Batch. The warm-up at '
+            'the start (the first steps at one speed, e.g. 0-60 s: load application and ice '
+            'smoothing) is left out, so the data and the offset start after it.</p>'
             + '</div>'
         )
         raw_data_form = _raw_data_tpl.batch(
@@ -1697,6 +1811,10 @@ def _(get_box_values, mo):
             "var tries = 0;"
             "function push() {"
             "  var doc; try { doc = window.parent.document; } catch (e) { return; }"
+            # This frame is drawn again whenever the Analysis page is redrawn
+            # (e.g. after Filter). Write the values only once per load, so a
+            # value the user typed afterwards is not put back.
+            "  if (window.parent.boxValuesGeneration === GENERATION) { return; }"
             "  var done = 0;"
             "  for (var i = 0; i < WANTED.length; i++) {"
             "    var label = WANTED[i][0], value = WANTED[i][1];"
@@ -1713,8 +1831,9 @@ def _(get_box_values, mo):
             "      break;"
             "    }"
             "  }"
+            "  if (done === WANTED.length) { window.parent.boxValuesGeneration = GENERATION; return; }"
             "  tries++;"
-            "  if (done < WANTED.length && tries < 20) { setTimeout(push, 200); }"
+            "  if (tries < 20) { setTimeout(push, 200); }"
             "}"
             "setTimeout(push, 100);"
             "</script></body></html>"
@@ -1871,11 +1990,18 @@ def _(
         _table, selection="multi", page_size=12, show_column_summaries=False, show_data_types=False,
     )
 
-    _n_empty = 0
-    if len(_table) > 0:
-        _n_empty = int(_table["Empty fields"].sum())
+    # How many tests have been checked by hand (answered "yes").
+    _n_cof_reviewed = 0
+    _n_params_reviewed = 0
+    if "CoF reviewed" in _table.columns:
+        _n_cof_reviewed = int((_table["CoF reviewed"] == "yes").sum())
+    if "Parameters reviewed" in _table.columns:
+        _n_params_reviewed = int((_table["Parameters reviewed"] == "yes").sum())
     database_tests_panel = mo.vstack([
-        mo.md(f"**{len(_table)}** tests, **{_n_empty}** empty fields."),
+        mo.md(
+            f"**{len(_table)}** tests: CoF reviewed **{_n_cof_reviewed}**, "
+            f"parameters reviewed **{_n_params_reviewed}**."
+        ),
         db_tests_table,
     ], gap=1)
     return database_tests_panel, db_tests_table
@@ -2325,7 +2451,8 @@ def _(
             "Every uploaded `.txt` file goes through **Offset &rarr; Filter &rarr; "
             "Find zeros &rarr; Evaluate with pulse &rarr; Save**, one after another. "
             "Uses the **Raw Data** settings and the **Filter pts / Static % / Dyn min % / "
-            "Dyn max %** boxes from the Analysis tab, with pulse offset 0 ms. "
+            "Dyn max %** boxes from the Analysis tab. The app moves the pulse to its best "
+            "position in every step and saves the numbers. "
             "The information about each test can be filled in afterwards on the "
             "**Database** tab."
         ),
@@ -2339,7 +2466,9 @@ def _(
             mo.md(
                 f"**{len(_plan['existing'])}** of the {len(_plan['files'])} files are already saved: "
                 + ", ".join(_plan["existing"])
-                + ". Do you want to overwrite them?"
+                + ". Do you want to overwrite them?  \n"
+                "An overwritten test keeps its id, its information and its own **load correction** "
+                "(every test has its own); the Load correction box is used only for new files."
             ),
             mo.hstack([batch_overwrite_btn, batch_skip_btn], justify="start", gap=1),
         ], gap=1), kind="warn"))
@@ -2707,6 +2836,413 @@ def _(
     return (materials_tab,)
 
 
+# ── Review (check the saved tests one by one, several people at once) ─────
+@app.cell
+def _(mo):
+    # The test this person has open for review: {"kind": "cof" or "params",
+    # "reviewer": name, "test_id", "file_name"}, or None.
+    get_review, set_review = mo.state(None)
+    get_review_msg, set_review_msg = mo.state(None)
+    return get_review, get_review_msg, set_review, set_review_msg
+
+
+@app.cell
+def _(db_mod, mo, open_in_analysis, set_review, set_review_msg):
+    # This cell must not READ any state (no get_...() in here), for the same
+    # reason as open_in_analysis: otherwise it would be made again after each
+    # "next", and the button that asked for it would act again.
+    REVIEW_KIND_NAMES = {"cof": "CoF", "params": "parameters"}
+
+    # The tests this person skipped (or answered "no") in this session, per
+    # kind, so "next" does not give them the same test again. A plain
+    # dictionary, not a state: nothing on the page shows it.
+    review_skipped = {"cof": [], "params": []}
+
+    def review_open_cof(test_id, file_name, reviewer):
+        """Open a test for its CoF review on the Analysis tab."""
+        open_in_analysis(test_id, (
+            f"Reviewing the **CoF** of **{file_name}** (test #{test_id}) as **{reviewer}**."
+        ))
+
+    def review_next(kind, reviewer, skip_id=None):
+        """Give `reviewer` the next test whose answer for `kind` is not
+        "yes", and open it: a CoF review on the Analysis tab, a parameters
+        review in the form on the Review tab. `skip_id`: a test this person
+        does not want again in this session (skipped or answered "no")."""
+        if skip_id is not None:
+            review_skipped[kind].append(skip_id)
+        _claimed = db_mod.claim_next_for_review(kind, reviewer, review_skipped[kind])
+        if _claimed is None:
+            set_review(None)
+            set_review_msg(mo.callout(mo.md(
+                f"**No test left to review for {REVIEW_KIND_NAMES[kind]}.** Every test is "
+                "answered \"yes\", open by someone else, or skipped by you."
+            ), kind="success"))
+            return
+        set_review({
+            "kind": kind, "reviewer": reviewer,
+            "test_id": _claimed["test_id"], "file_name": _claimed["file_name"],
+        })
+        set_review_msg(None)
+        if kind == "cof":
+            review_open_cof(_claimed["test_id"], _claimed["file_name"], reviewer)
+    return REVIEW_KIND_NAMES, review_next, review_open_cof
+
+
+@app.cell
+def _(db_mod, form_rows_html, mo):
+    # Who is reviewing and what. Created AND laid out here (see
+    # db_fill_form), so typing the name rebuilds nothing.
+    review_form = mo.Html(form_rows_html([
+        ("Your name", "{name}", ""),
+        ("Review", "{kind}", ""),
+    ])).batch(
+        name=mo.ui.text(placeholder="e.g. Rashid", full_width=True),
+        kind=mo.ui.radio(options={"CoF": "cof", "Parameters": "params"}, value="CoF", inline=True),
+    )
+    review_start_btn = mo.ui.run_button(label="&#9654; Start")
+    review_refresh_btn = mo.ui.run_button(label="&#8635; Refresh")
+    review_controls = mo.vstack([
+        mo.Html('<p class="section-label" style="margin:0">REVIEW THE SAVED TESTS</p>'),
+        mo.md(
+            "You get the saved tests one by one, in file-name order, but only those whose "
+            "**CoF reviewed** (or **Parameters reviewed**) is not \"yes\" yet. When you answer, "
+            "the next one opens. A test you **skip** goes to the end of the queue, for everyone, "
+            "so it comes again only after all the others.  \n"
+            "Several people can review at the same time: the test you have open is kept for "
+            f"you, so nobody else gets it (for {db_mod.REVIEW_CLAIM_MINUTES} minutes without an answer, "
+            "then it is free again). Everyone needs a different name."
+        ),
+        review_form,
+        mo.hstack([review_start_btn, review_refresh_btn], justify="start", gap=1),
+    ], gap=1)
+    return review_controls, review_form, review_refresh_btn, review_start_btn
+
+
+@app.cell
+def _(
+    REVIEW_KIND_NAMES,
+    db_mod,
+    get_database_version,
+    get_review,
+    get_tests_version,
+    mo,
+    review_form,
+    review_refresh_btn,
+):
+    # How far the review is, and who has which test open. Other people's
+    # answers show after Refresh (or after your own next answer).
+    review_refresh_btn.value
+    get_review()
+    get_tests_version()
+    get_database_version()
+    _kind = review_form.value["kind"]
+    _progress = db_mod.review_progress(_kind)
+    # "CoF" or "Parameters" (capital first letter at the start of the line)
+    _kind_name = REVIEW_KIND_NAMES[_kind]
+    _kind_name = _kind_name[0].upper() + _kind_name[1:]
+    _text = (
+        f"**{_kind_name} reviewed: {_progress['reviewed']} of {_progress['total']}** tests "
+        f"({_progress['total'] - _progress['reviewed']} left)."
+    )
+    if _progress["skipped"] > 0:
+        _text += f"  \n{_progress['skipped']} of those were skipped: they wait at the end of the queue."
+    if len(_progress["being_reviewed"]) > 0:
+        _open = []
+        for _name, _file in _progress["being_reviewed"]:
+            _open.append(f"{_name} ({_file})")
+        _text += "  \nOpen right now: " + ", ".join(_open) + "."
+    review_progress_panel = mo.md(_text)
+    return (review_progress_panel,)
+
+
+@app.cell
+def _(build_info_form, db_mod, get_review, get_samples_version, mo):
+    # The test this person has open. A parameters review is done right here:
+    # the test's information in the same boxes as on the Database tab
+    # (without the two "reviewed" boxes - the buttons answer those). A CoF
+    # review is done on the Analysis tab, which shows its own buttons.
+    get_samples_version()
+    _review = get_review()
+    review_params_columns = []
+    for _column in db_mod.list_info_columns():
+        if _column["field"] != "cof_reviewed" and _column["field"] != "params_reviewed":
+            review_params_columns.append(_column)
+    _values = {}
+    if _review is not None and _review["kind"] == "params":
+        _values = db_mod.get_info_values(_review["test_id"])
+    review_params_form = build_info_form(review_params_columns, _values)
+    review_params_ok_btn = mo.ui.run_button(label="&#10004; Parameters OK - save and next")
+    review_params_not_ok_btn = mo.ui.run_button(label="&#10008; Not OK - save and next")
+    review_skip_btn = mo.ui.run_button(label="&#8631; Skip")
+    review_stop_btn = mo.ui.run_button(label="&#9632; Stop reviewing")
+    review_open_analysis_btn = mo.ui.run_button(label="&#128202; Open in Analysis")
+
+    if _review is None:
+        review_current_panel = mo.md("Type your name, choose what to review and click **Start**.")
+    elif _review["kind"] == "cof":
+        review_current_panel = mo.vstack([
+            mo.md(
+                f"You are reviewing the **CoF** of **{_review['file_name']}** (test #{_review['test_id']}). "
+                "It is open on the **Analysis** tab: check the chart there and answer with the "
+                "buttons above it."
+            ),
+            mo.hstack([review_open_analysis_btn, review_skip_btn, review_stop_btn], justify="start", gap=1),
+        ], gap=1)
+    else:
+        review_current_panel = mo.vstack([
+            mo.md(
+                f"You are reviewing the **parameters** of **{_review['file_name']}** "
+                f"(test #{_review['test_id']}). Check the boxes, correct what is wrong, then answer."
+            ),
+            review_params_form,
+            mo.hstack(
+                [review_params_ok_btn, review_params_not_ok_btn, review_skip_btn, review_stop_btn],
+                justify="start", gap=1, wrap=True,
+            ),
+        ], gap=1)
+    return (
+        review_current_panel,
+        review_open_analysis_btn,
+        review_params_columns,
+        review_params_form,
+        review_params_not_ok_btn,
+        review_params_ok_btn,
+        review_skip_btn,
+        review_stop_btn,
+    )
+
+
+@app.cell
+def _(PANEL_STYLE, get_loaded_test, get_review, mo):
+    # The answer buttons above the chart, while a CoF review is open and its
+    # test is the one on the Analysis tab.
+    review_cof_ok_btn = mo.ui.run_button(label="&#10004; CoF OK - next")
+    review_cof_not_ok_btn = mo.ui.run_button(label="&#10008; CoF not OK - next")
+    review_cof_skip_btn = mo.ui.run_button(label="&#8631; Skip")
+    review_cof_stop_btn = mo.ui.run_button(label="&#9632; Stop reviewing")
+    _review = get_review()
+    _loaded = get_loaded_test()
+    review_bar = mo.Html("")
+    if (_review is not None and _review["kind"] == "cof"
+            and _loaded is not None and _loaded["test_id"] == _review["test_id"]):
+        _style = dict(PANEL_STYLE)
+        _style["border-left"] = "4px solid #2980b9"
+        review_bar = mo.vstack([
+            mo.md(
+                f"**Reviewing the CoF of {_review['file_name']}** (test #{_review['test_id']}) "
+                f"as **{_review['reviewer']}**.  \n"
+                "Check the chart. If something is wrong (pulse direction, offsets, filter), fix it "
+                "and click **Evaluate with pulse**: that new evaluation is saved when you answer. "
+                "Without a new evaluation only your answer is saved."
+            ),
+            mo.hstack(
+                [review_cof_ok_btn, review_cof_not_ok_btn, review_cof_skip_btn, review_cof_stop_btn],
+                justify="start", gap=1, wrap=True,
+            ),
+        ], gap=1).style(_style)
+    return (
+        review_bar,
+        review_cof_not_ok_btn,
+        review_cof_ok_btn,
+        review_cof_skip_btn,
+        review_cof_stop_btn,
+    )
+
+
+@app.cell
+def _(
+    db_mod,
+    get_database_version,
+    get_review,
+    info_fields,
+    mo,
+    review_next,
+    review_params_columns,
+    review_params_form,
+    review_params_not_ok_btn,
+    review_params_ok_btn,
+    set_database_version,
+    set_review_msg,
+):
+    # A parameters answer: save the boxes, store the answer, open the next test.
+    _answer = None
+    if review_params_ok_btn.value:
+        _answer = "yes"
+    elif review_params_not_ok_btn.value:
+        _answer = "no"
+    _review = get_review()
+    if _answer is not None and _review is not None and _review["kind"] == "params":
+        _typed = info_fields.read_typed_values(review_params_columns, review_params_form.value)
+        if len(_typed["not_numbers"]) > 0:
+            set_review_msg(mo.callout(mo.md(
+                f"**Not saved:** {', '.join(_typed['not_numbers'])} must be a number."
+            ), kind="warn"))
+        else:
+            try:
+                db_mod.save_info_values(_review["test_id"], _typed["values"])
+                db_mod.mark_reviewed(_review["test_id"], "params", _review["reviewer"], _answer)
+                set_database_version(get_database_version() + 1)
+                if _answer == "no":
+                    review_next("params", _review["reviewer"], skip_id=_review["test_id"])
+                else:
+                    review_next("params", _review["reviewer"])
+            except Exception as _e:
+                set_review_msg(mo.callout(mo.md(f"**Save failed:** {_e}"), kind="danger"))
+    return
+
+
+@app.cell
+def _(
+    active_eval_params,
+    active_filter_params,
+    cof_eval,
+    db_mod,
+    df_display,
+    df_proc,
+    get_eval_mode,
+    get_review,
+    get_tests_version,
+    mo,
+    pipeline,
+    plus_minus_result,
+    review_cof_not_ok_btn,
+    review_cof_ok_btn,
+    review_next,
+    set_results_status_msg,
+    set_tests_version,
+    stats_result,
+    step_df,
+):
+    # A CoF answer. If the test was evaluated again (Evaluate with pulse),
+    # that evaluation replaces the saved one first - same id, same
+    # information. Then the answer is stored and the next test opens.
+    _answer = None
+    if review_cof_ok_btn.value:
+        _answer = "yes"
+    elif review_cof_not_ok_btn.value:
+        _answer = "no"
+    _review = get_review()
+    if _answer is not None and _review is not None and _review["kind"] == "cof":
+        _test_id = _review["test_id"]
+        _can_answer = True
+        _mode = get_eval_mode()
+        if _mode == "pulse":
+            if cof_eval is None or stats_result is None:
+                _can_answer = False
+                set_results_status_msg(mo.callout(mo.md(
+                    "**Not answered:** the new evaluation is not finished. Click **Evaluate with pulse** again."
+                ), kind="warn"))
+            else:
+                try:
+                    _info = db_mod.get_info_values(_test_id)
+                    _marks = db_mod.get_review_marks(_test_id)
+                    # The CoF is not calculated again, so its load correction stays.
+                    _load_correction = db_mod.find_existing_test(_review["file_name"]).load_correction
+                    # Replaces the old copy in one go: if saving fails, the
+                    # old test is still there.
+                    db_mod.save_full_evaluation(
+                        _review["file_name"], active_filter_params, active_eval_params,
+                        df_display, df_proc, pipeline.is_filter_active(active_filter_params, df_proc),
+                        cof_eval, stats_result,
+                        step_df=step_df, plus_minus_result=plus_minus_result, test_id=_test_id,
+                        load_correction=_load_correction,
+                    )
+                    db_mod.save_info_values(_test_id, _info)
+                    db_mod.set_review_marks(_test_id, _marks)
+                except Exception as _e:
+                    _can_answer = False
+                    set_results_status_msg(mo.callout(mo.md(f"**Save failed:** {_e}"), kind="danger"))
+        elif _mode != "saved":
+            # Find zeros was clicked, but not Evaluate with pulse since.
+            _can_answer = False
+            set_results_status_msg(mo.callout(mo.md(
+                "**Not answered:** click **Evaluate with pulse** first, so there is an evaluation to save."
+            ), kind="warn"))
+        if _can_answer:
+            db_mod.mark_reviewed(_test_id, "cof", _review["reviewer"], _answer)
+            set_tests_version(get_tests_version() + 1)
+            if _answer == "no":
+                review_next("cof", _review["reviewer"], skip_id=_test_id)
+            else:
+                review_next("cof", _review["reviewer"])
+    return
+
+
+@app.cell
+def _(db_mod, get_review, mo, review_form, review_next, review_start_btn, set_review_msg):
+    # Start. In a cell of its own, on purpose: it must not use any button
+    # that is made again when a test opens (Skip, Stop, ...). A run_button
+    # stays True until marimo has finished ALL the updates its click caused,
+    # so if this cell ran again during those updates (because such a button
+    # was made again), it would see Start still clicked, open the test
+    # again, which makes the buttons again, ... and never stop.
+    # (get_review is changed only by this cell itself during a Start, and
+    # marimo never re-runs the cell that changed a state.)
+    if review_start_btn.value:
+        _review = get_review()
+        _name = review_form.value["name"].strip()
+        _kind = review_form.value["kind"]
+        if _name == "":
+            set_review_msg(mo.callout(mo.md(
+                "**Type your name first**, so the others can see which test you have open."
+            ), kind="warn"))
+        else:
+            # A test open under another kind or name is let go first.
+            if _review is not None and (_review["kind"] != _kind or _review["reviewer"] != _name):
+                db_mod.release_review_claim(_review["kind"], _review["reviewer"])
+            review_next(_kind, _name)
+    return
+
+
+@app.cell
+def _(
+    db_mod,
+    get_review,
+    mo,
+    review_cof_skip_btn,
+    review_cof_stop_btn,
+    review_next,
+    review_open_analysis_btn,
+    review_open_cof,
+    review_skip_btn,
+    review_stop_btn,
+    set_review,
+    set_review_msg,
+):
+    # Skip, Stop and Open in Analysis, from either tab. All these buttons
+    # are made again whenever the open test changes, so after a Skip or Stop
+    # this cell runs again with fresh, unclicked buttons and does nothing.
+    _review = get_review()
+    if _review is not None:
+        if review_skip_btn.value or review_cof_skip_btn.value:
+            # To the end of the queue, for everyone and for good
+            db_mod.skip_for_review(_review["test_id"], _review["kind"])
+            review_next(_review["kind"], _review["reviewer"], skip_id=_review["test_id"])
+        elif review_stop_btn.value or review_cof_stop_btn.value:
+            db_mod.release_review_claim(_review["kind"], _review["reviewer"])
+            set_review(None)
+            set_review_msg(mo.callout(mo.md(
+                f"Stopped. **{_review['file_name']}** is free again for the others."
+            ), kind="info"))
+        elif review_open_analysis_btn.value and _review["kind"] == "cof":
+            review_open_cof(_review["test_id"], _review["file_name"], _review["reviewer"])
+    return
+
+
+@app.cell
+def _(PANEL_STYLE, get_review_msg, mo, review_controls, review_current_panel, review_progress_panel):
+    _parts = [review_controls, review_progress_panel]
+    if get_review_msg() is not None:
+        _parts.append(get_review_msg())
+    _parts.append(mo.Html('<hr class="divider">'))
+    _parts.append(review_current_panel)
+    review_tab = mo.vstack([
+        mo.vstack(_parts, gap=2).style(PANEL_STYLE),
+    ], gap=2).style({"padding": "20px 0"})
+    return (review_tab,)
+
+
 # ── AI (predict a new test from the similar saved ones) ───────────────────
 @app.cell
 def _(mo):
@@ -3072,9 +3608,10 @@ def _(box_value_pusher, cof_chart, eval_table_panel, get_save_msg, mo, PANEL_STY
 
 
 @app.cell
-def _(actions_row, mo, raw_data_card, upload_card, viz_card):
+def _(actions_row, mo, raw_data_card, review_bar, upload_card, viz_card):
+    # review_bar is empty unless a CoF review is open (see the Review tab).
     results_tab = mo.vstack(
-        [upload_card, raw_data_card, actions_row, viz_card], gap=2
+        [review_bar, upload_card, raw_data_card, actions_row, viz_card], gap=2
     ).style({"padding": "20px 0"})
     return (results_tab,)
 
@@ -3149,15 +3686,16 @@ def _(mo):
     ANALYSIS_TAB = "&#128202;  Analysis"
     BATCH_TAB = "&#128193;  Batch"
     DATABASE_TAB = "&#128451;  Database"
+    REVIEW_TAB = "&#9989;  Review"
     SAMPLES_TAB = "&#129514;  Samples"
     MATERIALS_TAB = "&#129521;  Materials"
     AI_TAB = "&#129504;  AI"
     get_active_tab, set_active_tab = mo.state(ANALYSIS_TAB)
-    return AI_TAB, ANALYSIS_TAB, BATCH_TAB, DATABASE_TAB, MATERIALS_TAB, SAMPLES_TAB, get_active_tab, set_active_tab
+    return AI_TAB, ANALYSIS_TAB, BATCH_TAB, DATABASE_TAB, MATERIALS_TAB, REVIEW_TAB, SAMPLES_TAB, get_active_tab, set_active_tab
 
 
 @app.cell
-def _(AI_TAB, ANALYSIS_TAB, BATCH_TAB, DATABASE_TAB, MATERIALS_TAB, SAMPLES_TAB, ai_tab, batch_tab, database_tab, get_active_tab, materials_tab, mo, results_tab, samples_tab):
+def _(AI_TAB, ANALYSIS_TAB, BATCH_TAB, DATABASE_TAB, MATERIALS_TAB, REVIEW_TAB, SAMPLES_TAB, ai_tab, batch_tab, database_tab, get_active_tab, materials_tab, mo, results_tab, review_tab, samples_tab):
     # Only the active tab's real content goes into the page. mo.ui.tabs puts
     # every tab's HTML into the one output marimo sizes against its 5 MB
     # limit, and each tab can hold a chart of ~2 MB - both at once was what
@@ -3177,6 +3715,7 @@ def _(AI_TAB, ANALYSIS_TAB, BATCH_TAB, DATABASE_TAB, MATERIALS_TAB, SAMPLES_TAB,
         ANALYSIS_TAB: _placeholder,
         BATCH_TAB: _placeholder,
         DATABASE_TAB: _placeholder,
+        REVIEW_TAB: _placeholder,
         SAMPLES_TAB: _placeholder,
         MATERIALS_TAB: _placeholder,
         AI_TAB: _placeholder,
@@ -3185,6 +3724,8 @@ def _(AI_TAB, ANALYSIS_TAB, BATCH_TAB, DATABASE_TAB, MATERIALS_TAB, SAMPLES_TAB,
         tab_contents[BATCH_TAB] = batch_tab
     elif get_active_tab() == DATABASE_TAB:
         tab_contents[DATABASE_TAB] = database_tab
+    elif get_active_tab() == REVIEW_TAB:
+        tab_contents[REVIEW_TAB] = review_tab
     elif get_active_tab() == SAMPLES_TAB:
         tab_contents[SAMPLES_TAB] = samples_tab
     elif get_active_tab() == MATERIALS_TAB:

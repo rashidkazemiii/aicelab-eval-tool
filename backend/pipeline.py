@@ -7,9 +7,12 @@ the pipeline logic can be read and edited in one place, without it being
 mixed into marimo cell bodies.
 """
 
+import logging
+
 import numpy as np
 import pandas as pd
 
+import speed_pulse
 from physics import CoF as cof_calc
 from physics import utility_functions
 from physics import statistics as stat_funcs
@@ -154,17 +157,25 @@ def pulse_edges_to_minima(df_display, pulse_edges):
     })
 
 
-def compute_pulse_evaluation(df_display, pulse_edges, eval_params):
+def compute_pulse_evaluation(df_display, pulse_edges, eval_params, pulse_boxes=None,
+                             static_mode="peak_after_jump"):
     """"Evaluate with pulse": the cycle boundaries are the speed pulse's
-    edges, the static CoF is the first peak after each edge (searched up to
-    Dyn min %), and the dynamic CoF is the mean over Dyn min..Dyn max %.
-    Steps marked noisy (too many zero crossings in one stroke, see
-    speed_pulse.step_has_extra_crossings) are left out completely - their
-    step_df row numbers are returned in "skipped_steps".
+    edges, the static CoF is the first peak after the CoF has jumped up
+    (searched from each edge up to Dyn min %), and the dynamic CoF is the
+    mean over Dyn min..Dyn max %. Steps marked noisy (the pulse fits
+    nowhere, see pulse_position.find_position) are left out completely -
+    their step_df row numbers are returned in "skipped_steps".
+    `pulse_boxes`: the numbers in the chart's pulse boxes and the reversed
+    steps that `pulse_edges` were made with, {"offsets_ms": {step: ms},
+    "reversed": [steps]} (None = nothing moved or reversed). Only passed on,
+    so that they are saved with the test.
+    `static_mode`: which peak is the static one, see utility_functions.Evaluate.
     Returns None if the inputs aren't ready yet.
     """
     if df_display is None or pulse_edges is None or eval_params is None:
         return None
+    if pulse_boxes is None:
+        pulse_boxes = {"offsets_ms": {}, "reversed": []}
     skipped_steps = []
     if "noisy" in pulse_edges.columns:
         noisy_edges = pulse_edges[pulse_edges["noisy"]]
@@ -179,12 +190,128 @@ def compute_pulse_evaluation(df_display, pulse_edges, eval_params):
         float(eval_params["static_range"]),
         float(eval_params["dyn_min"]),
         float(eval_params["dyn_max"]),
-        static_mode="first_peak",
+        static_mode=static_mode,
     )
     return {
         "minima": minima, "cof_res": cof_res, "static_method": "pulse",
-        "skipped_steps": skipped_steps,
+        "skipped_steps": skipped_steps, "pulse_boxes": pulse_boxes,
     }
+
+
+def _most_likely_offset_ms(distance_s, half_period):
+    """The offset in ms that moves a pulse by `distance_s`. Moving it by one
+    stroke more or less puts the edges on the same places (only the
+    direction changes), so there are several possible numbers. The boxes
+    are filled with whole numbers, so a whole one is preferred, and then
+    the smallest."""
+    strokes = round(distance_s / half_period)
+    best = None
+    for extra in (0, -1, 1):
+        offset_ms = round(float(distance_s - (strokes + extra) * half_period) * 1000, 1)
+        is_whole = offset_ms == round(offset_ms)
+        if best is None:
+            best = offset_ms
+            best_is_whole = is_whole
+        elif is_whole and (not best_is_whole or abs(offset_ms) < abs(best)):
+            best = offset_ms
+            best_is_whole = True
+    return best
+
+
+def _same_cycles(step, saved_cycles, cof_res):
+    """How many saved cycles of one step `cof_res` has too, with the same
+    static and dynamic CoF."""
+    times = cof_res["dynamicCoFTime"].to_numpy(dtype=float)
+    statics = cof_res["staticCoF"].to_numpy(dtype=float)
+    dynamics = cof_res["dynamicCoF"].to_numpy(dtype=float)
+    if len(times) == 0:
+        return 0
+    count = 0
+    for _, cycle in saved_cycles.iterrows():
+        if not (step["start"] <= cycle["dynamicCoFTime"] <= step["end"]):
+            continue
+        nearest = int(np.argmin(np.abs(times - cycle["dynamicCoFTime"])))
+        same_static = abs(statics[nearest] - cycle["staticCoF"]) < 1e-9
+        same_dynamic = abs(dynamics[nearest] - cycle["dynamicCoF"]) < 1e-9
+        if same_static and same_dynamic:
+            count += 1
+    return count
+
+
+def _had_extra_crossings(crossing_times, step_start, step_end, half_period):
+    """True when two zero crossings inside the step are closer together than
+    one stroke. Until December 2026 the pulse of such a step was left out at
+    first and then drawn from the step's start, so the offsets saved for it
+    are counted from there. `crossing_times` must be sorted."""
+    in_step = crossing_times[(crossing_times >= step_start) & (crossing_times <= step_end)]
+    for j in range(len(in_step) - 1):
+        if in_step[j + 1] - in_step[j] < utility_functions.SHORT_CYCLE_FACTOR * half_period:
+            return True
+    return False
+
+
+def find_pulse_boxes(df_display, df_proc, step_df, saved_minima, saved_cycles, eval_params):
+    """Finds out what the chart's pulse boxes showed when a test was
+    evaluated, for a test saved before these numbers were stored with it.
+    Returns {"offsets_ms": {step index: ms}, "reversed": [step index, ...]}.
+
+    Offset: the distance from the pulse as it is drawn at first (on the
+    step's first zero crossing) to the saved pulse edges (`saved_minima`).
+    Reversed: the pulse is evaluated both ways round, and the one that gives
+    the saved static values (`saved_cycles`) is the one that was used.
+
+    Only tests evaluated before December 11, 2026 have no stored numbers.
+    Their static CoF was the first peak of all ("first_peak"), so that rule
+    is used for comparing."""
+    boxes = {"offsets_ms": {}, "reversed": []}
+    if len(saved_minima) == 0 or len(saved_cycles) == 0:
+        return boxes
+    zero_crossings = compute_zero_crossings(df_proc)
+    first_pulse = speed_pulse.build_speed_pulse(df_display, step_df, zero_crossings)
+    if first_pulse is None:
+        return boxes
+    crossing_times = np.sort(zero_crossings["Min Zeit"].to_numpy(dtype=float))
+
+    saved_times = np.sort(saved_minima["Min Zeit"].to_numpy(dtype=float))
+    offsets_s = {}
+    for step in first_pulse["steps"]:
+        half_period = 30.0 / step["speed"]
+        saved_edge = speed_pulse.middle_saved_edge(saved_times, step["start"], step["end"], half_period)
+        if saved_edge is None:
+            continue
+        if _had_extra_crossings(crossing_times, step["start"], step["end"], half_period):
+            first_edge = step["start"]
+        else:
+            own_edges = first_pulse["edges"][first_pulse["edges"]["step"] == step["index"]]
+            first_edge = own_edges["time"].iloc[0]
+        offset_ms = _most_likely_offset_ms(saved_edge - first_edge, half_period)
+        if offset_ms != 0:
+            boxes["offsets_ms"][step["index"]] = offset_ms
+            offsets_s[step["index"]] = offset_ms / 1000.0
+
+    pulse = speed_pulse.build_speed_pulse(df_display, step_df, saved_minima, boxes["offsets_ms"])
+    edges = speed_pulse.shift_edges(pulse["edges"], offsets_s)
+    all_steps = []
+    for step in pulse["steps"]:
+        all_steps.append(step["index"])
+    # These two evaluations are only for comparing, so their messages about
+    # skipped cycles are not printed.
+    logging.disable(logging.WARNING)
+    try:
+        normal = compute_pulse_evaluation(df_display, edges, eval_params, static_mode="first_peak")
+        turned = compute_pulse_evaluation(
+            df_display, speed_pulse.reverse_edges(edges, all_steps), eval_params, static_mode="first_peak",
+        )
+    finally:
+        logging.disable(logging.NOTSET)
+    if normal is None or turned is None:
+        return boxes
+    for step in pulse["steps"]:
+        same_normal = _same_cycles(step, saved_cycles, normal["cof_res"])
+        same_turned = _same_cycles(step, saved_cycles, turned["cof_res"])
+        if same_turned > same_normal:
+            boxes["reversed"].append(step["index"])
+    return boxes
 
 
 NOTE_SKIPPED_NOISY = "Skipped: noisy"

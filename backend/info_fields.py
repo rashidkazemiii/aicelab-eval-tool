@@ -88,29 +88,33 @@ def build_database_table():
     rows = []
     for test in database.list_tests():
         row = {"id": test["id"], "File name": test["file_name"]}
-        n_empty = 0
         values = all_values.get(test["id"], {})
         for column in columns:
             text = value_as_text(values.get(column["id"]))
             row[column["label"]] = text
-            if text == "":
-                n_empty = n_empty + 1
         row["Material"] = _text_or_empty(test["material"])
-        row["Empty fields"] = n_empty
+        row["CoF reviewed by"] = _text_or_empty(test["cof_reviewed_by"])
+        row["Parameters reviewed by"] = _text_or_empty(test["params_reviewed_by"])
         row["Saved"] = _text_or_empty(test["uploaded_at"])[:16]
         row["Filter pts"] = _text_or_empty(test["filter_window"])
+        row["Load correction"] = _text_or_empty(test["load_correction"])
         row["Static %"] = _text_or_empty(test["static_range"])
         row["Dyn min %"] = _text_or_empty(test["dynamic_min"])
         row["Dyn max %"] = _text_or_empty(test["dynamic_max"])
         row["Steps"] = test["steps"]
         rows.append(row)
 
-    names = ["id", "File name", "Empty fields"]
+    names = ["id", "File name"]
     for column in columns:
         names.append(column["label"])
+        # Who gave the answer, right after it (set by the Review tab)
+        if column["field"] == "cof_reviewed":
+            names.append("CoF reviewed by")
+        if column["field"] == "params_reviewed":
+            names.append("Parameters reviewed by")
         if column["field"] == "sample":
             names.append("Material")    # read from the sample, so it has no box
-    names = names + ["Steps", "Saved", "Filter pts", "Static %", "Dyn min %", "Dyn max %"]
+    names = names + ["Steps", "Saved", "Filter pts", "Load correction", "Static %", "Dyn min %", "Dyn max %"]
     return pd.DataFrame(rows, columns=names)
 
 
@@ -178,13 +182,26 @@ def build_sample_table():
     return _build_list_table(database.SAMPLE_FIELDS, database.list_samples())
 
 
+# The form's "Reviewed by" box. Not an information column: the name is
+# stored with the answer it belongs to (see database.review_marks_for).
+REVIEWER_KEY = "reviewer_name"
+
+
+def typed_reviewer(typed):
+    """The name typed in the form's "Reviewed by" box, "" when empty."""
+    if _is_empty(typed.get(REVIEWER_KEY)):
+        return ""
+    return str(typed[REVIEWER_KEY]).strip()
+
+
 def save_typed_values(test_ids, typed):
     """Store the Database tab's form on the ticked tests. `typed` is
     {column key: typed text}. For one test the form shows all its values, so
     an emptied box clears that value. For several tests the form starts
     empty, so only the boxes filled in are stored. Nothing is stored when a
-    number column holds something else. Returns (number of tests saved,
-    list of problems as text)."""
+    number column holds something else, or when "CoF reviewed" or
+    "Parameters reviewed" is answered without a name. Returns (number of
+    tests saved, list of problems as text)."""
     read = read_typed_values(database.list_info_columns(), typed)
     if len(read["not_numbers"]) > 0:
         problems = []
@@ -201,6 +218,17 @@ def save_typed_values(test_ids, typed):
         if len(filled) == 0:
             return 0, ["fill in at least one box"]
         values = filled
+
+    # Look at every test first, so either all of them are saved or none.
+    reviewer = typed_reviewer(typed)
+    all_marks = {}
+    for test_id in test_ids:
+        marks, missing = database.review_marks_for(test_id, values, reviewer)
+        if len(missing) > 0:
+            return 0, [f"who reviewed it? You answered {' and '.join(missing)}, so type "
+                       "the name in the box \"Reviewed by\""]
+        all_marks[test_id] = marks
     for test_id in test_ids:
         database.save_info_values(test_id, values)
+        database.set_review_marks(test_id, all_marks[test_id])
     return len(test_ids), []

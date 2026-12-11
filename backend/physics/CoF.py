@@ -24,14 +24,12 @@ def calculate(df: pd.DataFrame, normal_load_correction_factor: float | None) -> 
         warnings.warn("CoF is not the real CoF. Careful with units.")
         df["CoF"] = df["RK OFT Links"] + df["RK OFT Rechts"]
     else:
-
-        def calculate_cof_ith_corrected_nl(row):
-            NL = row["Belastung"] - normal_load_correction_factor
-            if NL == 0:
-                return np.nan
-            return (row["RK OFT Links"] + row["RK OFT Rechts"]) / NL
-
-        df["CoF"] = df.apply(calculate_cof_ith_corrected_nl, axis=1)
+        # The whole column at once (the same formula as row by row, but
+        # much faster on 200,000 rows). A load of exactly 0 after the
+        # correction gives NaN, not a division by zero.
+        NL = df["Belastung"] - normal_load_correction_factor
+        NL = NL.where(NL != 0, np.nan)
+        df["CoF"] = (df["RK OFT Links"] + df["RK OFT Rechts"]) / NL
     return df
 
 

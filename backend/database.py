@@ -22,6 +22,7 @@ One SQLite file (tribology.db, next to this module) holds:
 
 from __future__ import annotations
 
+import json
 import math
 import os
 from datetime import datetime
@@ -34,10 +35,15 @@ from sqlalchemy import (
 )
 from sqlalchemy.orm import DeclarativeBase, relationship, sessionmaker
 
+from physics.utility_functions import STATIC_PEAK_RULE
+
 _DB_PATH = os.path.join(os.path.dirname(__file__), "tribology.db")
 DATABASE_URL = f"sqlite:///{_DB_PATH}"
 
-engine = create_engine(DATABASE_URL, connect_args={"check_same_thread": False})
+# timeout: when somebody else is writing at the same moment (several people
+# reviewing), wait up to 60 s for them instead of failing after SQLite's
+# usual 5 s with "database is locked". Saving a test can take longer than 5 s.
+engine = create_engine(DATABASE_URL, connect_args={"check_same_thread": False, "timeout": 60})
 SessionLocal = sessionmaker(bind=engine, autoflush=False, autocommit=False)
 
 
@@ -60,9 +66,17 @@ class Test(Base):
     dynamic_max   = Column(Float)
     # How the static CoF was found: "fixed_window" (Evaluate - biggest value
     # in the first static_range % of the cycle) or "pulse" (Evaluate with
-    # pulse - first peak after the speed pulse's edge). NULL on tests saved
+    # pulse - first peak after the CoF jumps up). NULL on tests saved
     # before this column existed = fixed_window.
     static_method = Column(String)
+    # What the chart's pulse boxes showed when the test was evaluated, as
+    # JSON: {"offsets_ms": {"0": 7.0}, "reversed": [3]} (step numbers count
+    # from 0). The app fills the boxes with the best position it finds; they
+    # can be changed by hand. "peak_rule" in it is the number of the rule the
+    # static peak was found with (utility_functions.STATIC_PEAK_RULE).
+    # NULL on tests saved before this column existed; their numbers
+    # are calculated back when they are loaded (pipeline.find_pulse_boxes).
+    pulse_boxes   = Column(Text)
 
     # Test conditions, typed in by hand on the Database tab. Kept with
     # the test so a model can later learn how they affect the CoF.
@@ -83,6 +97,47 @@ class Test(Base):
     ice_bulk_temp    = Column(Float) # [deg C]
     ice_unevenness   = Column(Float) # [um]
     note          = Column(Text)
+    # Whether someone has checked this test by hand: "yes" or "no"
+    # (NULL = not answered yet). cof_reviewed: the CoF chart and evaluation
+    # (pulse direction, offsets, cycles). params_reviewed: the test's
+    # information (sample, force, temperatures, ...).
+    cof_reviewed    = Column(String)
+    params_reviewed = Column(String)
+    # From the lab's test matrix (Versuchsmatrix), see BUILTIN_INFO_COLUMNS.
+    test_date        = Column(String)  # "YYYY-MM-DD"
+    operator         = Column(String)
+    counter_body     = Column(String)  # see COLUMN_CHOICES: what the sample slid on
+    programme        = Column(String)  # the test programme (velocity steps, running-in, ...)
+    normal_force_set = Column(Float)   # [N] set on the tribometer; normal_force is the real one
+    water            = Column(String)  # the water the ice was made of
+    water_volume     = Column(Float)   # [ml]
+    running_in       = Column(String)  # running-in phase before the test, as written in the matrix
+    ambient_temperature = Column(Float)  # [deg C] of the room
+    ambient_humidity    = Column(Float)  # [%] of the room
+    air_pressure     = Column(Float)   # [bar] of the cooled airflow
+    matrix_evaluation = Column(String) # "Data evaluated (YES/NO)" + comment from the matrix
+    # [N] The load correction the CoF was calculated with:
+    # CoF = friction / (Belastung - load_correction). 0 = no correction.
+    # Set when the evaluation is saved; it is an evaluation setting like
+    # filter_window, so it has no box in the forms.
+    load_correction  = Column(Float)
+    # Who answered it and when (text "YYYY-MM-DD HH:MM:SS"), set by the
+    # Review tab.
+    cof_reviewed_by    = Column(String)
+    cof_reviewed_at    = Column(String)
+    params_reviewed_by = Column(String)
+    params_reviewed_at = Column(String)
+    # Who is reviewing it right now and since when, so two people reviewing
+    # at the same time never get the same test (see claim_next_for_review).
+    cof_claim_by    = Column(String)
+    cof_claim_at    = Column(String)
+    params_claim_by = Column(String)
+    params_claim_at = Column(String)
+    # When it was last skipped on the Review tab (text "YYYY-MM-DD
+    # HH:MM:SS"). Skipped tests wait at the end of the review queue, for
+    # everyone, so they come only after all the others.
+    cof_skipped_at    = Column(String)
+    params_skipped_at = Column(String)
     # Stroke of the eccentric ("Hub Exzenter" in the file header), read from
     # the file when the test is saved; can also be typed in on the Database tab. Needed
     # to turn a step's speed (U/min) into a sliding velocity (m/s).
@@ -336,11 +391,24 @@ def create_tables() -> None:
 # Stroke is protected because the velocity charts and Export summary need it,
 # in mm. Sample is, because it is chosen from the Samples tab's list.
 BUILTIN_INFO_COLUMNS = [
+    ("CoF reviewed", "", "text", "cof_reviewed", 0),
+    ("Parameters reviewed", "", "text", "params_reviewed", 0),
+    ("Test date", "", "text", "test_date", 0),
+    ("Operator", "", "text", "operator", 0),
     ("Sample", "", "text", "sample", 1),
+    ("Counter body", "", "text", "counter_body", 0),
+    ("Programme", "", "text", "programme", 0),
+    ("Normal force set", "N", "number", "normal_force_set", 0),
     ("Normal force", "N", "number", "normal_force", 0),
     ("Ice", "", "text", "ice_state", 0),
+    ("Water", "", "text", "water", 0),
+    ("Water volume", "ml", "number", "water_volume", 0),
+    ("Running-in", "", "text", "running_in", 0),
     ("Chamber temperature", "°C", "number", "temperature", 0),
     ("Humidity", "%", "number", "humidity", 0),
+    ("Ambient temperature", "°C", "number", "ambient_temperature", 0),
+    ("Ambient humidity", "%", "number", "ambient_humidity", 0),
+    ("Air pressure", "bar", "number", "air_pressure", 0),
     ("Chamber", "", "text", "chamber_state", 0),
     ("Sample cooled in", "", "text", "cooling_place", 0),
     ("Time after cooling", "min", "number", "cooling_wait", 0),
@@ -349,11 +417,15 @@ BUILTIN_INFO_COLUMNS = [
     ("Ice bulk temperature", "°C", "number", "ice_bulk_temp", 0),
     ("Ice unevenness", "µm", "number", "ice_unevenness", 0),
     ("Stroke", "mm", "number", "stroke_mm", 1),
+    ("Matrix evaluation", "", "text", "matrix_evaluation", 0),
     ("Note", "", "text", "note", 0),
 ]
 
 # The columns chosen from a fixed list: {Test attribute: choices}.
 COLUMN_CHOICES = {
+    "cof_reviewed": ["yes", "no"],
+    "params_reviewed": ["yes", "no"],
+    "counter_body": ["ice", "POM (dry contact)"],
     "ice_state": ["dry", "wet"],
     "chamber_state": ["open", "closed", "closed (plexiglass)", "covered with plastic foil"],
     "cooling_place": ["freezer", "cooling chamber"],
@@ -366,6 +438,7 @@ RESERVED_COLUMN_NAMES = [
     "dyn min %", "dyn max %", "steps", "empty fields", "material",
     "step", "start", "end", "drehzahl", "velocity", "direction",
     "static cof", "static sd", "dynamic cof", "dynamic sd", "step note",
+    "cof reviewed by", "parameters reviewed by", "load correction",
 ]
 
 
@@ -458,6 +531,79 @@ def _clean(v) -> Optional[float]:
         return None
 
 
+def _add_evaluation_rows(db, test, stats_df, plus_minus_df, per_cycle_df, minima_df):
+    """Add the rows of one evaluation (per step, plus/minus, per cycle and
+    zero crossings) to `test`. The caller commits."""
+    for _, row in stats_df.iterrows():
+        db.add(Result(
+            test_id=test.id,
+            time_range=row.get("Time Range"),
+            static_mean_cof=_clean(row.get("Static Avg")),
+            static_sd=_clean(row.get("Static Std Dev")),
+            static_n=_clean(row.get("Static N")),
+            static_sum=_clean(row.get("Static Avg x N")),
+            static_variance=_clean(row.get("Static Var")),
+            dynamic_mean_cof=_clean(row.get("Dynamic Avg")),
+            dynamic_sd=_clean(row.get("Dynamic Std Dev")),
+            dynamic_n=_clean(row.get("Dynamic N")),
+            dynamic_sum=_clean(row.get("Dynamic Avg x N")),
+            dynamic_variance=_clean(row.get("Dynamic Var")),
+            note=row.get("Note"),
+        ))
+
+    if plus_minus_df is not None:
+        row_index = 0
+        for _, row in plus_minus_df.iterrows():
+            db.add(PlusMinusResult(
+                test_id=test.id,
+                row_index=row_index,
+                group_name=row.get("Group"),
+                time_range=row.get("Time Range"),
+                static_mean_cof=_clean(row.get("Static Avg")),
+                static_sd=_clean(row.get("Static Std Dev")),
+                static_n=_clean(row.get("Static N")),
+                static_sum=_clean(row.get("Static Avg x N")),
+                static_variance=_clean(row.get("Static Var")),
+                dynamic_mean_cof=_clean(row.get("Dynamic Avg")),
+                dynamic_sd=_clean(row.get("Dynamic Std Dev")),
+                dynamic_n=_clean(row.get("Dynamic N")),
+                dynamic_sum=_clean(row.get("Dynamic Avg x N")),
+                dynamic_variance=_clean(row.get("Dynamic Var")),
+            ))
+            row_index = row_index + 1
+
+    for idx, row in per_cycle_df.iterrows():
+        db.add(PerCycle(
+            test_id=test.id, cycle_index=int(idx),
+            static_cof_time=_clean(row.get("staticCoFTime")),
+            static_cof=_clean(row.get("staticCoF")),
+            dynamic_cof_time=_clean(row.get("dynamicCoFTime")),
+            dynamic_cof=_clean(row.get("dynamicCoF")),
+            dynamic_sd=_clean(row.get("dynamicCoFSD")),
+            dynamic_n=_clean(row.get("dynamicCoFn")),
+            dynamic_sigma=_clean(row.get("dynamicCoFsigma")),
+            dynamic_variance=_clean(row.get("dynamicCoFvariance")),
+            start_dynamic_time=_clean(row.get("startdynamicTime")),
+            start_dynamic_cof=_clean(row.get("startdynamicCoF")),
+            end_dynamic_time=_clean(row.get("enddynamicTime")),
+            end_dynamic_cof=_clean(row.get("enddynamicCoF")),
+        ))
+
+    if minima_df is not None and not minima_df.empty:
+        _records = []
+        for idx, row in minima_df.iterrows():
+            _records.append({
+                "test_id": test.id, "crossing_index": int(idx),
+                "minus_min_time": _clean(row.get("-Min Zeit")),
+                "minus_min_cof": _clean(row.get("-Min CoF")),
+                "plus_min_time": _clean(row.get("+Min Zeit")),
+                "plus_min_cof": _clean(row.get("+Min CoF")),
+                "min_time": _clean(row.get("Min Zeit")),
+                "min_cof": _clean(row.get("Min CoF")),
+            })
+        db.bulk_insert_mappings(Minima, _records)
+
+
 def save_evaluation(
     file_name: str,
     data_type: str,
@@ -472,91 +618,43 @@ def save_evaluation(
     static_method: str = "fixed_window",      # see Test.static_method
     step_df: Optional[pd.DataFrame] = None,   # the file's step table — see Step
     plus_minus_df: Optional[pd.DataFrame] = None,  # from pipeline.compute_plus_minus_stats
+    test_id: Optional[int] = None,  # keep this id (a test saved again); None = the next free id
+    load_correction: Optional[float] = None,  # [N] see Test.load_correction
+    pulse_boxes: Optional[dict] = None,  # see Test.pulse_boxes
 ) -> int:
-    """Persist one complete evaluation to the database. Returns the new test.id."""
+    """Persist one complete evaluation to the database. Returns the new test.id.
+
+    A test saved again: pass its id as `test_id`. The old copy is deleted
+    in the same go as the new one is saved, so if anything fails (e.g. the
+    database is busy), both are undone and the old test is still there."""
     db = SessionLocal()
     try:
+        if test_id is not None:
+            old_test = db.query(Test).filter(Test.id == test_id).first()
+            if old_test is not None:
+                db.delete(old_test)
+                db.flush()
         if filter_window is None:
             _filter_window_value = None
         else:
             _filter_window_value = int(filter_window)
+        if pulse_boxes is None:
+            _pulse_boxes_text = None
+        else:
+            _pulse_boxes_text = _write_pulse_boxes(pulse_boxes)
         test = Test(
+            id=test_id,
             file_name=file_name, data_type=data_type,
             filter_window=_filter_window_value,
             static_range=static_range, dynamic_min=dynamic_min, dynamic_max=dynamic_max,
             static_method=static_method,
+            load_correction=load_correction,
+            pulse_boxes=_pulse_boxes_text,
         )
         db.add(test)
         db.flush()  # populate test.id before adding children
 
-        for _, row in stats_df.iterrows():
-            db.add(Result(
-                test_id=test.id,
-                time_range=row.get("Time Range"),
-                static_mean_cof=_clean(row.get("Static Avg")),
-                static_sd=_clean(row.get("Static Std Dev")),
-                static_n=_clean(row.get("Static N")),
-                static_sum=_clean(row.get("Static Avg x N")),
-                static_variance=_clean(row.get("Static Var")),
-                dynamic_mean_cof=_clean(row.get("Dynamic Avg")),
-                dynamic_sd=_clean(row.get("Dynamic Std Dev")),
-                dynamic_n=_clean(row.get("Dynamic N")),
-                dynamic_sum=_clean(row.get("Dynamic Avg x N")),
-                dynamic_variance=_clean(row.get("Dynamic Var")),
-                note=row.get("Note"),
-            ))
-
-        if plus_minus_df is not None:
-            row_index = 0
-            for _, row in plus_minus_df.iterrows():
-                db.add(PlusMinusResult(
-                    test_id=test.id,
-                    row_index=row_index,
-                    group_name=row.get("Group"),
-                    time_range=row.get("Time Range"),
-                    static_mean_cof=_clean(row.get("Static Avg")),
-                    static_sd=_clean(row.get("Static Std Dev")),
-                    static_n=_clean(row.get("Static N")),
-                    static_sum=_clean(row.get("Static Avg x N")),
-                    static_variance=_clean(row.get("Static Var")),
-                    dynamic_mean_cof=_clean(row.get("Dynamic Avg")),
-                    dynamic_sd=_clean(row.get("Dynamic Std Dev")),
-                    dynamic_n=_clean(row.get("Dynamic N")),
-                    dynamic_sum=_clean(row.get("Dynamic Avg x N")),
-                    dynamic_variance=_clean(row.get("Dynamic Var")),
-                ))
-                row_index = row_index + 1
-
-        for idx, row in per_cycle_df.iterrows():
-            db.add(PerCycle(
-                test_id=test.id, cycle_index=int(idx),
-                static_cof_time=_clean(row.get("staticCoFTime")),
-                static_cof=_clean(row.get("staticCoF")),
-                dynamic_cof_time=_clean(row.get("dynamicCoFTime")),
-                dynamic_cof=_clean(row.get("dynamicCoF")),
-                dynamic_sd=_clean(row.get("dynamicCoFSD")),
-                dynamic_n=_clean(row.get("dynamicCoFn")),
-                dynamic_sigma=_clean(row.get("dynamicCoFsigma")),
-                dynamic_variance=_clean(row.get("dynamicCoFvariance")),
-                start_dynamic_time=_clean(row.get("startdynamicTime")),
-                start_dynamic_cof=_clean(row.get("startdynamicCoF")),
-                end_dynamic_time=_clean(row.get("enddynamicTime")),
-                end_dynamic_cof=_clean(row.get("enddynamicCoF")),
-            ))
-
-        if minima_df is not None and not minima_df.empty:
-            _records = []
-            for idx, row in minima_df.iterrows():
-                _records.append({
-                    "test_id": test.id, "crossing_index": int(idx),
-                    "minus_min_time": _clean(row.get("-Min Zeit")),
-                    "minus_min_cof": _clean(row.get("-Min CoF")),
-                    "plus_min_time": _clean(row.get("+Min Zeit")),
-                    "plus_min_cof": _clean(row.get("+Min CoF")),
-                    "min_time": _clean(row.get("Min Zeit")),
-                    "min_cof": _clean(row.get("Min CoF")),
-                })
-            db.bulk_insert_mappings(Minima, _records)
+        _add_evaluation_rows(db, test, stats_df, plus_minus_df, per_cycle_df, minima_df)
 
         if step_df is not None and not step_df.empty:
             for idx, row in step_df.iterrows():
@@ -644,6 +742,9 @@ def list_tests() -> list[dict]:
                 "material": t.material,
                 "note": t.note,
                 "stroke_mm": t.stroke_mm,
+                "load_correction": t.load_correction,
+                "cof_reviewed_by": t.cof_reviewed_by,
+                "params_reviewed_by": t.params_reviewed_by,
             }
             out.append(row)
         return out
@@ -775,12 +876,15 @@ def save_full_evaluation(
     stats_result: pd.DataFrame,
     step_df: Optional[pd.DataFrame] = None,
     plus_minus_result: Optional[pd.DataFrame] = None,
+    test_id: Optional[int] = None,
+    load_correction: Optional[float] = None,
 ) -> int:
     """Build the raw-sample dataframe from the current pipeline state and
     persist one full evaluation via save_evaluation(). Returns the new
-    test.id. The caller is responsible for any overwrite/conflict handling
-    (find_existing_test + delete_test) before calling this - it always
-    inserts a fresh row.
+    test.id. The caller decides whether a test of the same name may be
+    replaced (find_existing_test). `test_id`: when a test is saved again,
+    pass its id - it keeps its number, and the old copy is replaced in the
+    same go (see save_evaluation), so do not delete it first.
     """
     raw_df = df_display[["Zeit", "CoF"]].copy()
     if filter_active:
@@ -803,7 +907,64 @@ def save_full_evaluation(
         static_method=cof_eval.get("static_method", "fixed_window"),
         step_df=step_df,
         plus_minus_df=plus_minus_result,
+        test_id=test_id,
+        load_correction=load_correction,
+        pulse_boxes=cof_eval.get("pulse_boxes"),
     )
+
+
+def tests_to_evaluate_again() -> list[dict]:
+    """The tests evaluate_all_again.py works on, {"id", "file_name"}: every
+    test nobody has answered "CoF reviewed" for, and that was not evaluated
+    with the newest rule for the static peak yet."""
+    with engine.connect() as conn:
+        rows = conn.execute(text(
+            "SELECT id, file_name, pulse_boxes FROM tests "
+            "WHERE cof_reviewed IS NULL ORDER BY file_name"
+        )).fetchall()
+    tests = []
+    for row in rows:
+        if not _has_newest_peak_rule(row[2]):
+            tests.append({"id": row[0], "file_name": row[1]})
+    return tests
+
+
+def replace_evaluation(test_id: int, cof_eval: dict, stats_result: pd.DataFrame,
+                       plus_minus_result: pd.DataFrame) -> bool:
+    """Put a new evaluation in the place of a test's old one. Only the
+    results change: the signal, the steps, the information typed in, the
+    review marks and the id stay. The old results go and the new ones come
+    in one go, so if anything fails, the old ones are still there.
+
+    Returns False, and changes nothing, when the test must be left alone:
+    somebody has reviewed it, has it open for review right now, has just
+    evaluated it, or has put its pulse at another place than the app does."""
+    db = SessionLocal()
+    try:
+        test = db.query(Test).filter(Test.id == test_id).first()
+        if test is None or test.cof_reviewed is not None:
+            return False
+        if test.pulse_boxes is not None:
+            if _has_newest_peak_rule(test.pulse_boxes):
+                return False
+            if _read_pulse_boxes(test.pulse_boxes) != cof_eval["pulse_boxes"]:
+                return False
+        if test.cof_claim_at is not None and test.cof_claim_at >= _time_text(REVIEW_CLAIM_MINUTES):
+            return False
+        for table in (Result, PlusMinusResult, PerCycle, Minima):
+            db.query(table).filter(table.test_id == test_id).delete(synchronize_session=False)
+        _add_evaluation_rows(
+            db, test, stats_result, plus_minus_result, cof_eval["cof_res"], cof_eval["minima"],
+        )
+        test.static_method = cof_eval["static_method"]
+        test.pulse_boxes = _write_pulse_boxes(cof_eval["pulse_boxes"])
+        db.commit()
+        return True
+    except Exception:
+        db.rollback()
+        raise
+    finally:
+        db.close()
 
 
 def get_step_df(test_id: int):
@@ -861,11 +1022,44 @@ def get_step_df(test_id: int):
     return step_df
 
 
-def load_test_for_analysis(test_id: int) -> dict:
+def _write_pulse_boxes(pulse_boxes):
+    """The pulse boxes as the text stored in Test.pulse_boxes."""
+    stored = {
+        "offsets_ms": pulse_boxes["offsets_ms"],
+        "reversed": pulse_boxes["reversed"],
+        "peak_rule": STATIC_PEAK_RULE,
+    }
+    return json.dumps(stored)
+
+
+def _has_newest_peak_rule(text_value):
+    """Whether a test with this Test.pulse_boxes was evaluated with the
+    newest rule for the static peak. Without a number in it, it was the
+    first rule."""
+    if text_value is None:
+        return False
+    return json.loads(text_value).get("peak_rule", 1) >= STATIC_PEAK_RULE
+
+
+def _read_pulse_boxes(text_value):
+    """Test.pulse_boxes as a dict again. JSON turns the step numbers into
+    text, so they are made numbers here."""
+    stored = json.loads(text_value)
+    offsets_ms = {}
+    for key in stored["offsets_ms"]:
+        offsets_ms[int(key)] = float(stored["offsets_ms"][key])
+    return {"offsets_ms": offsets_ms, "reversed": stored["reversed"]}
+
+
+def load_test_for_analysis(test_id: int, with_pulse_boxes: bool = True) -> dict:
     """Everything the Analysis tab needs to show a saved test as if it had
     just been evaluated: the raw and filtered signal, the parameters, the
     evaluation result in Evaluate()'s own column names, and the step table.
-    Returns None if the test does not exist."""
+    Returns None if the test does not exist.
+
+    `with_pulse_boxes` False: for a test saved without pulse numbers, do not
+    calculate them back (that takes a few seconds)."""
+    import pipeline
     from physics import utility_functions
 
     db = SessionLocal()
@@ -881,6 +1075,7 @@ def load_test_for_analysis(test_id: int) -> dict:
             "dyn_max": str(test.dynamic_max),
         }
         static_method = test.static_method or "fixed_window"
+        pulse_boxes_text = test.pulse_boxes
         cycles = (
             db.query(PerCycle).filter(PerCycle.test_id == test_id)
             .order_by(PerCycle.cycle_index).all()
@@ -934,15 +1129,31 @@ def load_test_for_analysis(test_id: int) -> dict:
         "Min Zeit": _col(mins, "min_time"),
         "Min CoF": _col(mins, "min_cof"),
     })
+    # What the chart's pulse boxes showed (None = evaluated without pulse)
+    if static_method != "pulse":
+        pulse_boxes = None
+    elif pulse_boxes_text is not None:
+        pulse_boxes = _read_pulse_boxes(pulse_boxes_text)
+    elif not with_pulse_boxes:
+        pulse_boxes = None
+    else:
+        pulse_boxes = pipeline.find_pulse_boxes(
+            df_display, df_proc, step_df, minima, cof_res, eval_params,
+        )
     return {
         "test_id": test_id,
+        # Different at every load, so the chart fills its pulse boxes again
+        "load_id": datetime.now().isoformat(),
         "file_name": file_name,
         "df_display": df_display,
         "df_proc": df_proc,
         "filter_params": filter_params,
         "eval_params": eval_params,
         "static_method": static_method,
-        "cof_eval": {"minima": minima, "cof_res": cof_res, "static_method": static_method},
+        "cof_eval": {
+            "minima": minima, "cof_res": cof_res, "static_method": static_method,
+            "pulse_boxes": pulse_boxes,
+        },
         "step_df": step_df,
     }
 
@@ -1690,3 +1901,244 @@ def delete_test(test_id: int) -> bool:
         return True
     finally:
         db.close()
+
+
+# ── Review ──────────────────────────────────────────────────────────────────
+# The Review tab gives each person the next test whose "CoF reviewed" (or
+# "Parameters reviewed") is not "yes" yet. While a person has a test open,
+# it is "claimed" under their name, so somebody reviewing at the same time
+# gets a different test. A claim older than REVIEW_CLAIM_MINUTES counts as
+# given up (the person closed the app without finishing).
+
+REVIEW_CLAIM_MINUTES = 30
+
+
+def _review_columns(kind):
+    """The tests-table column names for one kind of review, "cof" or
+    "params". Never built from what a user typed."""
+    if kind != "cof" and kind != "params":
+        raise ValueError(f"unknown review kind: {kind}")
+    return {
+        "reviewed": kind + "_reviewed",
+        "by": kind + "_reviewed_by",
+        "at": kind + "_reviewed_at",
+        "claim_by": kind + "_claim_by",
+        "claim_at": kind + "_claim_at",
+        "skipped_at": kind + "_skipped_at",
+    }
+
+
+def _time_text(minutes_ago=0):
+    """Now (or `minutes_ago` minutes before now) as "YYYY-MM-DD HH:MM:SS".
+    Text in this form sorts in time order, so it can be compared in SQL."""
+    from datetime import timedelta
+    moment = datetime.now() - timedelta(minutes=minutes_ago)
+    return moment.strftime("%Y-%m-%d %H:%M:%S")
+
+
+def review_progress(kind):
+    """How far the review has got: {"total": tests, "reviewed": tests
+    answered "yes", "skipped": tests not answered "yes" that wait at the end
+    of the queue because they were skipped, "being_reviewed": [(name, file
+    name), ...] of the tests someone has open right now}."""
+    c = _review_columns(kind)
+    with engine.connect() as conn:
+        total = conn.execute(text("SELECT COUNT(*) FROM tests")).scalar()
+        reviewed = conn.execute(text(
+            f"SELECT COUNT(*) FROM tests WHERE {c['reviewed']} = 'yes'"
+        )).scalar()
+        skipped = conn.execute(text(
+            f"SELECT COUNT(*) FROM tests WHERE {c['skipped_at']} IS NOT NULL "
+            f"AND ({c['reviewed']} IS NULL OR {c['reviewed']} != 'yes')"
+        )).scalar()
+        rows = conn.execute(text(
+            f"SELECT {c['claim_by']}, file_name FROM tests "
+            f"WHERE {c['claim_by']} IS NOT NULL AND {c['claim_at']} >= :expired "
+            f"ORDER BY {c['claim_by']}, file_name"
+        ), {"expired": _time_text(REVIEW_CLAIM_MINUTES)}).fetchall()
+    being_reviewed = []
+    for row in rows:
+        being_reviewed.append((row[0], row[1]))
+    return {"total": total, "reviewed": reviewed, "skipped": skipped,
+            "being_reviewed": being_reviewed}
+
+
+def claim_next_for_review(kind, reviewer, skipped_ids):
+    """Give `reviewer` the next test to review: the first one (by file
+    name) that is not answered "yes", that nobody else has open, and that
+    is not in `skipped_ids` (the tests this person skipped). The tests
+    anybody skipped come last, the longest-skipped first (see
+    skip_for_review). The test this person had open before is let go
+    first. Returns {"test_id", "file_name"}, or None when there is nothing
+    left.
+
+    Done in one write to the database, so two people clicking at the same
+    moment can never get the same test: SQLite lets only one write happen
+    at a time, and the second one then sees the first one's claim."""
+    c = _review_columns(kind)
+    skipped_sql = ""
+    if len(skipped_ids) > 0:
+        numbers = []
+        for test_id in skipped_ids:
+            numbers.append(str(int(test_id)))
+        skipped_sql = " AND id NOT IN (" + ",".join(numbers) + ")"
+    with engine.begin() as conn:
+        conn.execute(text(
+            f"UPDATE tests SET {c['claim_by']} = NULL, {c['claim_at']} = NULL "
+            f"WHERE {c['claim_by']} = :name"
+        ), {"name": reviewer})
+        conn.execute(text(
+            f"UPDATE tests SET {c['claim_by']} = :name, {c['claim_at']} = :now "
+            f"WHERE id = (SELECT id FROM tests "
+            f"WHERE ({c['reviewed']} IS NULL OR {c['reviewed']} != 'yes') "
+            f"AND ({c['claim_by']} IS NULL OR {c['claim_at']} < :expired)"
+            # Not skipped first (0 before 1), then by when it was skipped
+            f"{skipped_sql} ORDER BY ({c['skipped_at']} IS NOT NULL), {c['skipped_at']}, file_name LIMIT 1)"
+        ), {"name": reviewer, "now": _time_text(), "expired": _time_text(REVIEW_CLAIM_MINUTES)})
+        row = conn.execute(text(
+            f"SELECT id, file_name FROM tests WHERE {c['claim_by']} = :name"
+        ), {"name": reviewer}).first()
+    if row is None:
+        return None
+    return {"test_id": row[0], "file_name": row[1]}
+
+
+def skip_for_review(test_id, kind):
+    """A test was skipped: it goes to the end of the review queue, for
+    everyone, and stays there (also after the app is closed). Skipped again
+    later, it goes to the end again."""
+    c = _review_columns(kind)
+    with engine.begin() as conn:
+        conn.execute(text(
+            f"UPDATE tests SET {c['skipped_at']} = :now WHERE id = :id"
+        ), {"now": _time_text(), "id": int(test_id)})
+
+
+def release_review_claim(kind, reviewer):
+    """`reviewer` stops reviewing: the test they had open is free again."""
+    c = _review_columns(kind)
+    with engine.begin() as conn:
+        conn.execute(text(
+            f"UPDATE tests SET {c['claim_by']} = NULL, {c['claim_at']} = NULL "
+            f"WHERE {c['claim_by']} = :name"
+        ), {"name": reviewer})
+
+
+def mark_reviewed(test_id, kind, reviewer, answer):
+    """Store the answer ("yes" or "no") for one test, with who gave it and
+    when, and let the test go."""
+    c = _review_columns(kind)
+    with engine.begin() as conn:
+        conn.execute(text(
+            f"UPDATE tests SET {c['reviewed']} = :answer, {c['by']} = :name, {c['at']} = :now, "
+            f"{c['claim_by']} = NULL, {c['claim_at']} = NULL WHERE id = :id"
+        ), {"answer": answer, "name": reviewer, "now": _time_text(), "id": int(test_id)})
+
+
+# Kept when a test is saved again (it is deleted and saved new), so the
+# names of who reviewed it, a skipped test's place at the end of the review
+# queue, and who has it open right now are not lost. The yes/no answers
+# themselves are information columns and are kept by the save form.
+_REVIEW_MARK_COLUMNS = ["cof_reviewed_by", "cof_reviewed_at", "params_reviewed_by", "params_reviewed_at",
+                        "cof_skipped_at", "params_skipped_at",
+                        "cof_claim_by", "cof_claim_at", "params_claim_by", "params_claim_at"]
+
+
+def get_review_marks(test_id):
+    """Who reviewed this test and when: {column: value}."""
+    db = SessionLocal()
+    try:
+        test = db.query(Test).filter(Test.id == test_id).first()
+        marks = {}
+        if test is not None:
+            for column in _REVIEW_MARK_COLUMNS:
+                marks[column] = getattr(test, column)
+        return marks
+    finally:
+        db.close()
+
+
+def set_review_marks(test_id, marks):
+    """Put back what get_review_marks gave, on the test saved again."""
+    db = SessionLocal()
+    try:
+        test = db.query(Test).filter(Test.id == test_id).first()
+        if test is not None:
+            for column in marks:
+                setattr(test, column, marks[column])
+            db.commit()
+    finally:
+        db.close()
+
+
+def review_marks_for(test_id, values, reviewer):
+    """Who gets the answers "CoF reviewed" / "Parameters reviewed" when a
+    form is saved on a test. `values` is the form, {column id: value};
+    `test_id` is the test as it is now (None for a new one); `reviewer` is
+    the typed name, "" when there is none.
+
+    Returns (marks, missing). `marks` goes to set_review_marks after saving:
+    a new or changed answer gets `reviewer` and the time now, an answer that
+    was already there keeps its name, an emptied one loses it. `missing`
+    lists the answers that need a name but have none - then nothing should
+    be saved."""
+    marks = {}
+    old_answers = {"cof_reviewed": None, "params_reviewed": None}
+    if test_id is not None:
+        marks = get_review_marks(test_id)
+        db = SessionLocal()
+        try:
+            test = db.query(Test).filter(Test.id == test_id).first()
+            if test is not None:
+                old_answers["cof_reviewed"] = test.cof_reviewed
+                old_answers["params_reviewed"] = test.params_reviewed
+        finally:
+            db.close()
+
+    missing = []
+    for column in list_info_columns():
+        field = column["field"]
+        if field not in old_answers or column["id"] not in values:
+            continue
+        answer = values[column["id"]]
+        name_column = field + "_by"
+        time_column = field + "_at"
+        if answer is None:
+            marks[name_column] = None
+            marks[time_column] = None
+        elif answer == old_answers[field] and marks.get(name_column):
+            continue    # the same answer as before: it keeps its name
+        elif reviewer == "":
+            missing.append(column["name"])
+        else:
+            marks[name_column] = reviewer
+            marks[time_column] = _time_text()
+    return marks, missing
+
+
+# ── Load correction ─────────────────────────────────────────────────────────
+# The "Load correction" box of the Raw Data card is text: "" means no
+# correction, a number N gives CoF = friction / (Belastung - N). (A typed
+# "0" has a special meaning there: the raw friction force, not a CoF.) On a
+# saved test the value is a number, 0 for "no correction".
+
+def load_correction_from_text(text_value):
+    """The box's text as the number stored with the test: 0 for "" (no
+    correction), None when it is not a number."""
+    if text_value is None:
+        return 0.0
+    text_value = str(text_value).strip().replace(",", ".")
+    if text_value == "":
+        return 0.0
+    try:
+        return float(text_value)
+    except ValueError:
+        return None
+
+
+def load_correction_to_text(value):
+    """A stored load correction as the box's text: "" for 0 (no
+    correction, so a real CoF and not the raw force), else the number."""
+    if value is None or value == 0:
+        return ""
+    return str(value)
