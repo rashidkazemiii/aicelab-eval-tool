@@ -36,6 +36,7 @@ from sqlalchemy import (
 from sqlalchemy.orm import DeclarativeBase, relationship, sessionmaker
 
 from physics.utility_functions import STATIC_PEAK_RULE
+from speed_pulse import step_label as pulse_step_label
 
 _DB_PATH = os.path.join(os.path.dirname(__file__), "tribology.db")
 DATABASE_URL = f"sqlite:///{_DB_PATH}"
@@ -103,6 +104,13 @@ class Test(Base):
     # information (sample, force, temperatures, ...).
     cof_reviewed    = Column(String)
     params_reviewed = Column(String)
+    # Answered in the CoF review: "all correct", or "uncertain: " and the
+    # steps that went wrong in the experiment (see experimental_steps_text).
+    experimental_steps = Column(String)
+    # The steps left out of the results by hand (the Ignore button in the
+    # chart's pulse strip): JSON list of step names, e.g. ["60-80 s"]. Their
+    # cycles stay saved, they are only not counted.
+    ignored_steps = Column(Text)
     # From the lab's test matrix (Versuchsmatrix), see BUILTIN_INFO_COLUMNS.
     test_date        = Column(String)  # "YYYY-MM-DD"
     operator         = Column(String)
@@ -393,6 +401,7 @@ def create_tables() -> None:
 BUILTIN_INFO_COLUMNS = [
     ("CoF reviewed", "", "text", "cof_reviewed", 0),
     ("Parameters reviewed", "", "text", "params_reviewed", 0),
+    ("Experimental steps", "", "text", "experimental_steps", 0),
     ("Test date", "", "text", "test_date", 0),
     ("Operator", "", "text", "operator", 0),
     ("Sample", "", "text", "sample", 1),
@@ -621,6 +630,7 @@ def save_evaluation(
     test_id: Optional[int] = None,  # keep this id (a test saved again); None = the next free id
     load_correction: Optional[float] = None,  # [N] see Test.load_correction
     pulse_boxes: Optional[dict] = None,  # see Test.pulse_boxes
+    ignored_steps: Optional[list] = None,  # see Test.ignored_steps
 ) -> int:
     """Persist one complete evaluation to the database. Returns the new test.id.
 
@@ -650,6 +660,7 @@ def save_evaluation(
             static_method=static_method,
             load_correction=load_correction,
             pulse_boxes=_pulse_boxes_text,
+            ignored_steps=write_ignored_steps(ignored_steps),
         )
         db.add(test)
         db.flush()  # populate test.id before adding children
@@ -878,6 +889,7 @@ def save_full_evaluation(
     plus_minus_result: Optional[pd.DataFrame] = None,
     test_id: Optional[int] = None,
     load_correction: Optional[float] = None,
+    ignored_steps: Optional[list] = None,
 ) -> int:
     """Build the raw-sample dataframe from the current pipeline state and
     persist one full evaluation via save_evaluation(). Returns the new
@@ -910,6 +922,7 @@ def save_full_evaluation(
         test_id=test_id,
         load_correction=load_correction,
         pulse_boxes=cof_eval.get("pulse_boxes"),
+        ignored_steps=ignored_steps,
     )
 
 
@@ -1076,6 +1089,7 @@ def load_test_for_analysis(test_id: int, with_pulse_boxes: bool = True) -> dict:
         }
         static_method = test.static_method or "fixed_window"
         pulse_boxes_text = test.pulse_boxes
+        ignored_steps = read_ignored_steps(test.ignored_steps)
         cycles = (
             db.query(PerCycle).filter(PerCycle.test_id == test_id)
             .order_by(PerCycle.cycle_index).all()
@@ -1155,7 +1169,42 @@ def load_test_for_analysis(test_id: int, with_pulse_boxes: bool = True) -> dict:
             "pulse_boxes": pulse_boxes,
         },
         "step_df": step_df,
+        "ignored_steps": ignored_steps,
     }
+
+
+def write_ignored_steps(ignored_steps):
+    """The ignored steps as stored in Test.ignored_steps: None when there
+    are none."""
+    if ignored_steps is None or len(ignored_steps) == 0:
+        return None
+    names = []
+    for name in ignored_steps:
+        names.append(str(name))
+    names.sort()
+    return json.dumps(names)
+
+
+def read_ignored_steps(text_value):
+    """Test.ignored_steps as a list of step names ([] when there are none)."""
+    if text_value is None or str(text_value).strip() == "":
+        return []
+    names = []
+    for name in json.loads(text_value):
+        names.append(str(name))
+    return names
+
+
+def get_ignored_steps(test_id):
+    """The steps ignored by hand, saved with a test (a list of names)."""
+    db = SessionLocal()
+    try:
+        test = db.query(Test).filter(Test.id == test_id).first()
+        if test is None:
+            return []
+        return read_ignored_steps(test.ignored_steps)
+    finally:
+        db.close()
 
 
 # CoF_Stat's column names, which the plus/minus rows use too.
@@ -2042,6 +2091,65 @@ def mark_reviewed(test_id, kind, reviewer, answer):
 _REVIEW_MARK_COLUMNS = ["cof_reviewed_by", "cof_reviewed_at", "params_reviewed_by", "params_reviewed_at",
                         "cof_skipped_at", "params_skipped_at",
                         "cof_claim_by", "cof_claim_at", "params_claim_by", "params_claim_at"]
+
+
+# The answer "Experimental steps" of the CoF review, as stored.
+STEPS_ALL_CORRECT = "all correct"
+STEPS_UNCERTAIN = "uncertain: "
+
+
+def step_label(start, end):
+    """How a step is named in the answer, e.g. "102-105 s"."""
+    return pulse_step_label(start, end)
+
+
+def experimental_steps_text(uncertain_labels):
+    """The stored answer: "all correct" when no step is uncertain, else
+    "uncertain: 102-105 s, 105-108 s"."""
+    if len(uncertain_labels) == 0:
+        return STEPS_ALL_CORRECT
+    return STEPS_UNCERTAIN + ", ".join(uncertain_labels)
+
+
+def read_experimental_steps(text_value):
+    """A stored answer read back: ("all", []), ("some", [step labels]) or
+    (None, []) when it is not answered (or typed in some other way)."""
+    if text_value is None:
+        return None, []
+    text_value = str(text_value).strip()
+    if text_value == STEPS_ALL_CORRECT:
+        return "all", []
+    if not text_value.startswith(STEPS_UNCERTAIN.strip()):
+        return None, []
+    labels = []
+    for part in text_value[len(STEPS_UNCERTAIN.strip()):].split(","):
+        if part.strip() != "":
+            labels.append(part.strip())
+    return "some", labels
+
+
+def get_experimental_steps(test_id):
+    """The test's stored answer "Experimental steps", None when not answered."""
+    db = SessionLocal()
+    try:
+        test = db.query(Test).filter(Test.id == test_id).first()
+        if test is None:
+            return None
+        return test.experimental_steps
+    finally:
+        db.close()
+
+
+def set_experimental_steps(test_id, text_value):
+    """Store the answer "Experimental steps" of one test."""
+    db = SessionLocal()
+    try:
+        test = db.query(Test).filter(Test.id == test_id).first()
+        if test is not None:
+            test.experimental_steps = text_value
+            db.commit()
+    finally:
+        db.close()
 
 
 def get_review_marks(test_id):

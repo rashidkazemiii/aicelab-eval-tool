@@ -316,6 +316,7 @@ def find_pulse_boxes(df_display, df_proc, step_df, saved_minima, saved_cycles, e
 
 NOTE_SKIPPED_NOISY = "Skipped: noisy"
 NOTE_NO_CYCLES = "Skipped: no cycles"
+NOTE_IGNORED = "Ignored by hand"
 
 
 def _steps_or_whole_file(df_display, step_df):
@@ -330,15 +331,42 @@ def _steps_or_whole_file(df_display, step_df):
     })
 
 
-def compute_stats(cof_eval, df_display, step_df):
+def is_ignored_step(step, ignored_steps):
+    """True when the step (a step_df row) is one of the steps ignored by
+    hand (`ignored_steps`: names like "60-80 s", see
+    speed_pulse.step_label)."""
+    if ignored_steps is None or len(ignored_steps) == 0:
+        return False
+    name = speed_pulse.step_label(step["Startzeit [s]"], step["Endzeit [s]"])
+    return name in ignored_steps
+
+
+def counted_cycles(cof_res, steps, ignored_steps):
+    """cof_res without the cycles of the steps ignored by hand. A cycle
+    belongs to the step its static CoF time lies in, as in CoF_Stat."""
+    if ignored_steps is None or len(ignored_steps) == 0:
+        return cof_res
+    static_time = cof_res["staticCoFTime"].to_numpy(dtype=float)
+    keep = np.ones(len(cof_res), dtype=bool)
+    for position in range(len(steps)):
+        step = steps.iloc[position]
+        if is_ignored_step(step, ignored_steps):
+            inside = (static_time >= step["Startzeit [s]"]) & (static_time <= step["Endzeit [s]"])
+            keep = keep & ~inside
+    return cof_res[keep].reset_index(drop=True)
+
+
+def compute_stats(cof_eval, df_display, step_df, ignored_steps=None):
     """Per-step CoF statistics for the current evaluation. Falls back to a
     single synthetic step spanning the whole file when there's no step data.
     Every active step gets a row, in time order: a step that produced no
     cycles keeps its time range with empty numbers, and its "Note" says why
-    it was not used. Raises on conversion/computation error.
+    it was not used. The steps ignored by hand (`ignored_steps`, names
+    like "60-80 s") get empty numbers and the note "Ignored by hand".
+    Raises on conversion/computation error.
     """
     steps = _steps_or_whole_file(df_display, step_df)
-    stats = stat_funcs.CoF_Stat(cof_eval["cof_res"], steps)
+    stats = stat_funcs.CoF_Stat(counted_cycles(cof_eval["cof_res"], steps, ignored_steps), steps)
 
     skipped_steps = cof_eval.get("skipped_steps", [])
 
@@ -356,7 +384,9 @@ def compute_stats(cof_eval, df_display, step_df):
         upper = step["Endzeit [s]"]
         # Same text CoF_Stat writes, so the two can be matched.
         time_range = f"{round(lower, 1)}-{round(upper, 1)}"
-        if time_range in stats_rows_by_range:
+        if is_ignored_step(step, ignored_steps):
+            row = {"Time Range": time_range, "Note": NOTE_IGNORED}
+        elif time_range in stats_rows_by_range:
             row = stats_rows_by_range[time_range]
             row["Note"] = ""
         else:
@@ -370,6 +400,43 @@ def compute_stats(cof_eval, df_display, step_df):
     return pd.DataFrame(rows, columns=list(stats.columns) + ["Note"])
 
 
+def step_results_from_stats(stats, step_df):
+    """The per-step table compute_stats made, in the form
+    database.get_step_results gives for a saved test (start, end, speed,
+    static_mean, static_sd, dynamic_mean, dynamic_sd), so the velocity
+    charts can be drawn before the test is saved. Steps without numbers are
+    left out."""
+    columns = ["start", "end", "speed", "static_mean", "static_sd", "dynamic_mean", "dynamic_sd"]
+    rows = []
+    if stats is not None and step_df is not None and "Drehzahl" in step_df.columns:
+        for _, stats_row in stats.iterrows():
+            static_mean = stats_row.get("Static Avg")
+            dynamic_mean = stats_row.get("Dynamic Avg")
+            if static_mean is None or dynamic_mean is None:
+                continue
+            if static_mean != static_mean or dynamic_mean != dynamic_mean:
+                continue
+            parts = str(stats_row["Time Range"]).split("-")
+            if len(parts) != 2:
+                continue
+            start = float(parts[0])
+            end = float(parts[1])
+            speed = None
+            for position in range(len(step_df)):
+                step = step_df.iloc[position]
+                if (abs(float(step["Startzeit [s]"]) - start) <= 0.05
+                        and abs(float(step["Endzeit [s]"]) - end) <= 0.05):
+                    speed = step["Drehzahl"]
+                    break
+            rows.append({
+                "start": start, "end": end, "speed": speed,
+                "static_mean": float(static_mean), "static_sd": stats_row.get("Static Std Dev"),
+                "dynamic_mean": float(dynamic_mean), "dynamic_sd": stats_row.get("Dynamic Std Dev"),
+            })
+    table = pd.DataFrame(rows, columns=columns)
+    return table.sort_values("start").reset_index(drop=True)
+
+
 # The largest difference between the recombined CoF AVG and the normal
 # per-step mean that still counts as "the same number" (floating-point noise).
 CHECK_TOLERANCE = 1e-9
@@ -377,7 +444,7 @@ CHECK_TOLERANCE = 1e-9
 GROUP_ORDER = ["CoF AVG", "CoF+", "CoF-"]
 
 
-def compute_plus_minus_stats(cof_eval, df_display, step_df, stats):
+def compute_plus_minus_stats(cof_eval, df_display, step_df, stats, ignored_steps=None):
     """Per-step statistics split into CoF+ and CoF- (positive and negative
     strokes), plus "CoF AVG": the two added back together.
 
@@ -387,10 +454,11 @@ def compute_plus_minus_stats(cof_eval, df_display, step_df, stats):
 
     Returns one DataFrame with a "Group" column, the rows ordered like the
     workbook: all CoF AVG rows, then all CoF+ rows, then all CoF- rows.
+    The steps ignored by hand are left out (see compute_stats).
     Raises on conversion/computation error.
     """
     steps = _steps_or_whole_file(df_display, step_df)
-    groups = stat_funcs.CoF_Stat_PlusMinus(cof_eval["cof_res"], steps)
+    groups = stat_funcs.CoF_Stat_PlusMinus(counted_cycles(cof_eval["cof_res"], steps, ignored_steps), steps)
 
     rows = []
     for group_name in GROUP_ORDER:

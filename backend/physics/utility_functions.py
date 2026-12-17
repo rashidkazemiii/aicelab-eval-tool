@@ -210,8 +210,15 @@ FIRST_PEAK_START_MARGIN_SAMPLES = 2
 # The number of this rule. It is saved with every evaluation, so
 # evaluate_all_again.py knows which tests were evaluated with an older one.
 # Add 1 when the rule is changed. (1 = each stroke on its own, 2 = all
-# strokes of a step use the same peak.)
-STATIC_PEAK_RULE = 2
+# strokes of a step use the same peak, 3 = the first cycle of every step is
+# left out.)
+STATIC_PEAK_RULE = 3
+# The first cycle of a step starts with the reversal where the speed
+# changes: the machine is still on its way from the old speed to the new
+# one. Its static peak is at an unusual place about 3 times as often as in
+# the other cycles (16 % of the steps against 6 %, all saved tests,
+# December 2026), so "peak_after_jump" leaves it out. False = keep it.
+LEAVE_OUT_FIRST_CYCLE_OF_STEP = True
 # A peak lower than this part of the cycle's dynamic CoF is on the plateau.
 STATIC_PEAK_MIN_PART = 0.15
 # So is a peak after which the CoF still jumps to more than this many times
@@ -441,7 +448,8 @@ def Evaluate(
                        before the jump); a cycle with no such peak gets the
                        biggest value before the dynamic window. Then all
                        strokes of a step in one direction get the same peak
-                       (use_usual_peak);
+                       (use_usual_peak). The first cycle of every step is
+                       left out (LEAVE_OUT_FIRST_CYCLE_OF_STEP);
       "first_peak"   - the first peak after the zero crossing, however
                        small. Used until December 2026; only still needed
                        to find the pulse offsets of tests saved then
@@ -544,11 +552,18 @@ def Evaluate(
     # it reuses j's own numbering rather than counting separately.
     # step_number counts the steps: it goes up when the speed changes.
     skipped_short_cycles = 0
+    skipped_first_cycles = 0
     step_number = 0
     for k in range(1, len(negMinTime)):
+        is_first_of_step = k == 1
         if Speed is not None and k > 1:
             if Speed[startIndex[k - 1] - 1] != Speed[startIndex[k - 2] - 1]:
                 step_number = step_number + 1
+                is_first_of_step = True
+        if is_first_of_step and static_mode == "peak_after_jump" and LEAVE_OUT_FIRST_CYCLE_OF_STEP:
+            # starts where the speed changes - disregard this cycle
+            skipped_first_cycles = skipped_first_cycles + 1
+            continue
         gap = negMinTime[k] - negMinTime[k - 1]
         gap_threshold = SRV_TIME_GAP_THRESHOLD
         half_period = None
@@ -633,6 +648,8 @@ def Evaluate(
             "Skipped %d cycle(s) shorter than the stroke time (noise).",
             skipped_short_cycles,
         )
+    if skipped_first_cycles > 0:
+        logger.info("Left out the first cycle of %d step(s).", skipped_first_cycles)
 
     # The recording almost always stops mid-stroke, so the last detected
     # crossing has no following crossing to pair with - the loop above can

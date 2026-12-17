@@ -94,6 +94,10 @@ def build_saved_test_figure(raw_df, eval_df):
     return fig
 
 
+# The y-axis title of the charts with the mean static and sliding friction.
+COF_AXIS_TITLE = "Coefficient of friction"
+
+
 def _nice_tick_step(largest):
     """A round tick spacing (0.05, 0.1, 0.2, 0.5, 1, 2, 5, ...) that gives
     about 2-5 ticks from 0 up to `largest`."""
@@ -232,7 +236,7 @@ def build_friction_velocity_figures(step_results, stroke_mm, title, all_steps=No
         fig.update_layout(
             height=340,
             margin=dict(l=60, r=20, t=40, b=50),
-            title=dict(text=title, x=0.98, xanchor="right", font=dict(size=13)),
+            title=dict(text=y_title, x=0, xref="paper", font=dict(size=14)),
             plot_bgcolor="#fff", paper_bgcolor="#fff",
             font=dict(color="#1f2a40", size=12),
             showlegend=False,
@@ -242,10 +246,16 @@ def build_friction_velocity_figures(step_results, stroke_mm, title, all_steps=No
                 range=[0, 2 * fastest], gridcolor="#e3e6ea", linecolor="#999", zeroline=False,
             ),
             yaxis=dict(
-                title=y_title, range=[0, top * 1.05], tickformat=".2f",
+                title=COF_AXIS_TITLE, range=[0, top * 1.05], tickformat=".2f",
                 gridcolor="#e3e6ea", linecolor="#999", zeroline=False,
             ),
         )
+        # The file name, top right
+        if title:
+            fig.add_annotation(
+                text=title, xref="paper", yref="paper", x=1, y=1.02, xanchor="right",
+                yanchor="bottom", showarrow=False, font=dict(size=13, color="#1f2a40"),
+            )
         # A dotted line where the speed turns from going up to coming down.
         fig.add_vline(x=fastest, line=dict(color="#bbb", width=1, dash="dot"))
         figures.append(fig)
@@ -296,14 +306,15 @@ def build_prediction_figures(curve, neighbours):
                 if value > top:
                     top = value
         fig.update_layout(
-            height=340,
-            margin=dict(l=60, r=20, t=40, b=50),
+            height=370,
+            margin=dict(l=60, r=20, t=70, b=50),
+            title=dict(text=y_title, x=0, xref="paper", y=0.97, font=dict(size=14)),
             plot_bgcolor="#fff", paper_bgcolor="#fff",
             font=dict(color="#1f2a40", size=12),
             legend=dict(orientation="h", yanchor="bottom", y=1.01, xanchor="left", x=0),
             xaxis=dict(title="Mean velocity (m/s)", rangemode="tozero",
                        gridcolor="#e3e6ea", linecolor="#999", zeroline=False),
-            yaxis=dict(title=y_title, range=[0, top * 1.05], tickformat=".2f",
+            yaxis=dict(title=COF_AXIS_TITLE, range=[0, top * 1.05], tickformat=".2f",
                        gridcolor="#e3e6ea", linecolor="#999", zeroline=False),
         )
         figures.append(fig)
@@ -406,7 +417,7 @@ def build_comparison_figures(table, means, all_series, x_label):
             font=dict(color="#1f2a40", size=12),
             legend=dict(orientation="h", yanchor="bottom", y=1.01, xanchor="left", x=0),
             xaxis=x_axis,
-            yaxis=dict(title=y_title, range=[0, float(table[column].max()) * 1.08], tickformat=".2f",
+            yaxis=dict(title=COF_AXIS_TITLE, range=[0, float(table[column].max()) * 1.08], tickformat=".2f",
                        gridcolor="#e3e6ea", linecolor="#999", zeroline=False),
         )
         figures.append(fig)
@@ -418,6 +429,9 @@ def build_comparison_figures(table, means, all_series, x_label):
 # click nonce). The iframe's JS finds the field by this placeholder, so
 # app.py must create the field with exactly this text.
 PULSE_EVAL_PLACEHOLDER = "__pulse_eval_request__"
+# The same for the steps ignored by hand (JSON: {"key": ignore_key,
+# "steps": ["60-80 s", ...]}).
+IGNORE_STEPS_PLACEHOLDER = "__ignored_steps__"
 
 def signal_for_chart(times, values):
     """One measured signal for a line trace of the chart: every sample, none
@@ -527,7 +541,8 @@ def build_cof_figure(df_display, df_proc, cof_eval, step_df, filter_active, spee
     return fig
 
 
-def figure_to_zoom_iframe_html(fig, zoom_key="default", pulse_key=None, pulse_boxes=None):
+def figure_to_zoom_iframe_html(fig, zoom_key="default", pulse_key=None, pulse_boxes=None,
+                               ignore_key=None, ignored_steps=None):
     """Wrap `fig` in a self-contained <iframe> tag with persistent x-zoom.
 
     The Y-axis is fixedrange (locked against manual drag/scroll) but is NOT
@@ -559,6 +574,13 @@ def figure_to_zoom_iframe_html(fig, zoom_key="default", pulse_key=None, pulse_bo
     "best_boxes"). None = all 0 and nothing reversed. From then on the
     browser keeps what is typed, under `pulse_key` (None = the same as
     zoom_key); a new key fills the boxes from `pulse_boxes` again.
+
+    `ignore_key` (None = off): every step's box in the pulse strip gets an
+    Ignore button; a click leaves the step out of the results, a second
+    click counts it again. The browser keeps the list under this key and
+    sends it to the hidden field IGNORE_STEPS_PLACEHOLDER. `ignored_steps`
+    is the list it starts with (the one saved with a loaded test), names
+    like "60-80 s".
     """
     # CDN URL is pinned to the installed plotly version (avoids version mismatch).
     buf = io.StringIO()
@@ -586,6 +608,16 @@ def figure_to_zoom_iframe_html(fig, zoom_key="default", pulse_key=None, pulse_bo
     start_offsets_json = json.dumps(start_offsets)
     start_reversed_json = json.dumps(start_reversed)
     pulse_eval_placeholder_json = json.dumps(PULSE_EVAL_PLACEHOLDER)
+    ignore_placeholder_json = json.dumps(IGNORE_STEPS_PLACEHOLDER)
+    if ignore_key is None:
+        ignore_key_json = "null"
+    else:
+        ignore_key_json = json.dumps(str(ignore_key))
+    start_ignored = []
+    if ignored_steps is not None:
+        for name in ignored_steps:
+            start_ignored.append(str(name))
+    start_ignored_json = json.dumps(start_ignored)
 
     iframe_html = f"""<!DOCTYPE html>
 <html><head>
@@ -605,7 +637,7 @@ body{{margin:0;overflow:hidden;font-family:system-ui,sans-serif;background:trans
 #pulse-title{{font-weight:700;font-size:10.5px;letter-spacing:.8px;
   text-transform:uppercase;color:#7a8390;white-space:nowrap;margin-bottom:6px}}
 #pulse-row{{display:flex;align-items:center;flex-wrap:wrap;gap:6px 8px;font-size:11.5px;color:#555}}
-#pulse-row label{{display:grid;grid-template-columns:132px 62px 26px;align-items:center;gap:6px;
+#pulse-row label{{display:grid;grid-template-columns:132px 62px 26px auto;align-items:center;gap:6px;
   padding:2px 6px 2px 8px;background:#fff;border:1px solid #dfe3e8;border-radius:5px;white-space:nowrap}}
 #pulse-row label span{{color:#444;overflow:hidden;text-overflow:ellipsis}}
 #pulse-row label b{{font-weight:600;color:#1f2a40;margin-right:4px}}
@@ -622,6 +654,12 @@ body{{margin:0;overflow:hidden;font-family:system-ui,sans-serif;background:trans
 #pulse-row button.rev:hover{{background:#eef1f4}}
 #pulse-row button.rev.on{{color:#fff;background:#2980b9;border-color:#2980b9}}
 #pulse-row button.rev:disabled{{opacity:.4;cursor:default}}
+/* "Ignore": leaves the step out of the results. Red when on. */
+#pulse-row button.ign{{height:22px;padding:0 6px;font-size:11px;font-weight:600;
+  color:#7a8390;background:#fff;border:1px solid #cfd5dc;border-radius:3px}}
+#pulse-row button.ign:hover{{background:#eef1f4}}
+#pulse-row button.ign.on{{color:#fff;background:#c0392b;border-color:#c0392b}}
+#pulse-row label.ignored span{{text-decoration:line-through;color:#c0392b}}
 /* "Reverse all": the same look as the small buttons, with a text. */
 #pulse-row button#pulse-reverse-all{{color:#1f2a40;background:#fff;border-color:#cfd5dc}}
 #pulse-row button#pulse-reverse-all:hover{{background:#eef1f4}}
@@ -796,6 +834,39 @@ function setupPulseOffset() {{
   // Every step's Reverse button, for "Reverse all"
   var revButtons = [];
 
+  // The steps ignored by hand (names like "60-80 s"), kept per test
+  // (IGNORE_KEY) like the offsets, started from the saved list. Sent to
+  // Python 1 s after the last click: the page (and this chart) is drawn
+  // again when the results change, so quick clicks cause that only once.
+  var ignored = null, ignoreTimer = null;
+  if (IGNORE_KEY !== null) {{
+    try {{
+      window.parent.__cofIgnoredSteps = window.parent.__cofIgnoredSteps || {{}};
+      if (!(IGNORE_KEY in window.parent.__cofIgnoredSteps)) {{
+        window.parent.__cofIgnoredSteps[IGNORE_KEY] = START_IGNORED.slice();
+      }}
+      ignored = window.parent.__cofIgnoredSteps[IGNORE_KEY];
+    }} catch(e) {{ ignored = START_IGNORED.slice(); }}
+  }}
+  function toggleIgnored(button) {{
+    var name = button.dataset.stepName;
+    var at = ignored.indexOf(name);
+    if (at >= 0) {{
+      ignored.splice(at, 1);
+      button.classList.remove("on");
+      button.parentNode.classList.remove("ignored");
+    }} else {{
+      ignored.push(name);
+      button.classList.add("on");
+      button.parentNode.classList.add("ignored");
+    }}
+    if (ignoreTimer !== null) clearTimeout(ignoreTimer);
+    ignoreTimer = setTimeout(function() {{
+      ignoreTimer = null;
+      pushToMarimo(IGNORE_PLACEHOLDER, {{ key: IGNORE_KEY, steps: ignored }});
+    }}, 1000);
+  }}
+
   for (var s = 0; s < steps.length; s++) {{
     var label = document.createElement("label");
     var text = document.createElement("span");
@@ -841,6 +912,24 @@ function setupPulseOffset() {{
       label.title = "No clear up and down of the CoF in this step - left out by Evaluate with pulse";
     }}
     label.appendChild(text); label.appendChild(box); label.appendChild(revButton);
+    // "Ignore": leaves this step out of the results (and the saved ones).
+    if (ignored !== null && !steps[s].noisy) {{
+      var ignoreButton = document.createElement("button");
+      ignoreButton.type = "button";
+      ignoreButton.className = "ign";
+      ignoreButton.textContent = "Ignore";
+      ignoreButton.title = "Leave this step out of the results (click again to count it)";
+      ignoreButton.dataset.stepName = steps[s].label;
+      if (ignored.indexOf(steps[s].label) >= 0) {{
+        ignoreButton.classList.add("on");
+        label.classList.add("ignored");
+      }}
+      ignoreButton.addEventListener("click", function(ev) {{
+        ev.preventDefault();
+        toggleIgnored(ev.currentTarget);
+      }});
+      label.appendChild(ignoreButton);
+    }}
     row.appendChild(label);
   }}
   // "Reverse all": one click on every step's Reverse button (not the
@@ -880,6 +969,10 @@ function setupPulseOffset() {{
 }}
 
 var PULSE_EVAL_PLACEHOLDER = {pulse_eval_placeholder_json};
+var IGNORE_PLACEHOLDER = {ignore_placeholder_json};
+var IGNORE_KEY = {ignore_key_json};
+var START_IGNORED = {start_ignored_json};
+
 var PULSE_KEY = {pulse_key_json};
 var START_OFFSETS = {start_offsets_json};
 var START_REVERSED = {start_reversed_json};

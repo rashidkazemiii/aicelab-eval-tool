@@ -84,6 +84,12 @@ def middle_saved_edge(edge_times, step_start, step_end, half_period):
     return float(in_step[len(in_step) // 2])
 
 
+def step_label(start, end):
+    """How a step is named for people, e.g. "102-105 s" (used for the
+    steps ignored by hand and the experimental-steps answer)."""
+    return f"{round(float(start), 1):g}-{round(float(end), 1):g} s"
+
+
 def build_speed_pulse(df_display, step_df, minima=None, saved_offsets_ms=None):
     """Build the pulse for every active step that has a speed.
 
@@ -110,7 +116,8 @@ def build_speed_pulse(df_display, step_df, minima=None, saved_offsets_ms=None):
                       shift one step's pulse without touching the others,
       "steps"       - list of {"index": 0-based step_df row, "speed": U/min,
                       "start": Startzeit [s], "end": Endzeit [s],
-                      "noisy": True if the pulse fits nowhere} for every
+                      "noisy": True if the pulse fits nowhere,
+                      "label": its name, see step_label} for every
                       step that got a pulse, in order,
       "best_boxes"  - how to move the pulse to its best position, in the
                       form the chart's boxes use: {"offsets_ms": {step
@@ -258,6 +265,7 @@ def build_speed_pulse(df_display, step_df, minima=None, saved_offsets_ms=None):
         steps.append({
             "index": step_index, "speed": float(speed),
             "start": step_start, "end": step_end, "noisy": noisy,
+            "label": step_label(step_start, step_end),
         })
 
     if len(edge_time) == 0:

@@ -779,6 +779,50 @@ def _(charts, mo):
 
 
 @app.cell
+def _(charts, mo):
+    # Hidden text field the chart writes the steps ignored by hand into,
+    # after a click on a step's Ignore button (see setupPulseOffset() in
+    # charts.py). Found by its placeholder, like pulse_eval_field.
+    ignore_steps_field = mo.ui.text(value="", placeholder=charts.IGNORE_STEPS_PLACEHOLDER)
+    return (ignore_steps_field,)
+
+
+@app.cell
+def _(get_loaded_test, parsed_file_id):
+    # Names the list of steps ignored by hand. The browser keeps the list
+    # under this name; a new name starts again from ignore_start_steps (the
+    # list saved with a loaded test, else none). Every load of a test gets
+    # a new name, so it always starts from what is saved.
+    _loaded = get_loaded_test()
+    ignore_key = None
+    ignore_start_steps = []
+    if parsed_file_id:
+        ignore_key = f"ignore-{parsed_file_id[0]}"
+        if _loaded is not None:
+            ignore_key = f"{ignore_key}-{_loaded['load_id']}"
+            ignore_start_steps = _loaded["ignored_steps"]
+    return ignore_key, ignore_start_steps
+
+
+@app.cell
+def _(ignore_key, ignore_start_steps, ignore_steps_field):
+    # The steps ignored by hand right now (names like "60-80 s"): what the
+    # chart sent last, if it was sent for this file, else the starting list.
+    import json as _json
+    ignored_steps = ignore_start_steps
+    if ignore_steps_field.value:
+        try:
+            _sent = _json.loads(ignore_steps_field.value)
+        except ValueError:
+            _sent = None
+        if _sent is not None and _sent.get("key") == ignore_key:
+            ignored_steps = []
+            for _name in _sent.get("steps", []):
+                ignored_steps.append(str(_name))
+    return (ignored_steps,)
+
+
+@app.cell
 def _(file_upload, get_loaded_test):
     # The file the Analysis tab is working on: the test loaded from the Database tab
     # if there is one, else the uploaded file. None when neither.
@@ -995,19 +1039,19 @@ def _(cof_eval_pulse, get_eval_mode, get_loaded_test, get_pulse_eval_request):
 
 
 @app.cell
-def _(cof_eval, df_display, pipeline, step_df):
+def _(cof_eval, df_display, ignored_steps, pipeline, step_df):
     stats_result = None
     stats_error = None
     if cof_eval is not None and df_display is not None:
         try:
-            stats_result = pipeline.compute_stats(cof_eval, df_display, step_df)
+            stats_result = pipeline.compute_stats(cof_eval, df_display, step_df, ignored_steps)
         except Exception as _e:
             stats_error = str(_e)
     return stats_error, stats_result
 
 
 @app.cell
-def _(cof_eval, df_display, pipeline, stats_result, step_df):
+def _(cof_eval, df_display, ignored_steps, pipeline, stats_result, step_df):
     # The same statistics split into CoF+ and CoF- (positive and negative
     # strokes), plus CoF AVG: the two added back together and checked
     # against stats_result. Kept apart from stats_result so a problem here
@@ -1016,7 +1060,9 @@ def _(cof_eval, df_display, pipeline, stats_result, step_df):
     plus_minus_error = None
     if cof_eval is not None and df_display is not None and stats_result is not None:
         try:
-            plus_minus_result = pipeline.compute_plus_minus_stats(cof_eval, df_display, step_df, stats_result)
+            plus_minus_result = pipeline.compute_plus_minus_stats(
+                cof_eval, df_display, step_df, stats_result, ignored_steps,
+            )
         except Exception as _e:
             plus_minus_error = str(_e)
     return plus_minus_error, plus_minus_result
@@ -1087,6 +1133,7 @@ def _(
     df_display,
     df_proc,
     get_review,
+    ignored_steps,
     info_fields,
     mo,
     overwrite_btn,
@@ -1176,6 +1223,7 @@ def _(
                         df_display, df_proc, _filter_active, cof_eval, stats_result,
                         step_df=step_df, plus_minus_result=plus_minus_result,
                         test_id=_old_id, load_correction=_load_correction,
+                        ignored_steps=ignored_steps,
                     )
                     db_mod.save_info_values(_test_id, _typed["values"])
                     db_mod.set_review_marks(_test_id, _review_marks)
@@ -1446,7 +1494,7 @@ def _(df_display, get_loaded_test, get_zeros_file_id, parsed_file_id, speed_puls
 
 
 @app.cell
-def _(active_filter_params, charts, cof_eval, df_display, df_proc, mo, parsed_file_id, pipeline, pulse, pulse_boxes, pulse_key, step_df, zero_crossings):
+def _(active_filter_params, charts, cof_eval, df_display, df_proc, ignore_key, ignore_start_steps, mo, parsed_file_id, pipeline, pulse, pulse_boxes, pulse_key, step_df, zero_crossings):
     if df_display is None:
         cof_chart = mo.Html(
             '<div style="height:360px;display:flex;align-items:center;justify-content:center;'
@@ -1471,9 +1519,50 @@ def _(active_filter_params, charts, cof_eval, df_display, df_proc, mo, parsed_fi
             # is never applied to the next one.
             mo.Html(charts.figure_to_zoom_iframe_html(
                 _fig, zoom_key=f"live-{_fname}", pulse_key=pulse_key, pulse_boxes=pulse_boxes,
+                ignore_key=ignore_key, ignored_steps=ignore_start_steps,
             )),
         ], gap=0)
     return (cof_chart,)
+
+
+@app.cell
+def _(
+    analysis_file_name,
+    charts,
+    data_loader,
+    db_mod,
+    file_upload,
+    get_loaded_test,
+    mo,
+    pipeline,
+    stats_result,
+    step_df,
+):
+    # Static and sliding friction against mean velocity, like Show chart on
+    # the Database tab, for the evaluation on this tab - an uploaded file
+    # or a test loaded from the Database tab. The stroke comes from the
+    # saved test, else from the file's header.
+    analysis_velocity_panel = mo.Html("")
+    _step_results = pipeline.step_results_from_stats(stats_result, step_df)
+    if len(_step_results) > 0:
+        _stroke = None
+        _loaded = get_loaded_test()
+        if _loaded is not None:
+            _details = db_mod.get_test_details(_loaded["test_id"])
+            if _details is not None:
+                _stroke = _details["stroke_mm"]
+        elif file_upload.value:
+            _stroke = data_loader.read_stroke_mm(file_upload.value[0].contents.decode("latin-1"))
+        _title = ""
+        if analysis_file_name is not None:
+            _title = analysis_file_name.replace(".txt", "")
+        _figures = charts.build_friction_velocity_figures(_step_results, _stroke, _title, all_steps=step_df)
+        if _figures is not None:
+            analysis_velocity_panel = mo.vstack([
+                mo.Html('<p class="section-label" style="margin:0">FRICTION VS. VELOCITY (PER STEP, &plusmn; STD DEV)</p>'),
+                mo.hstack([mo.ui.plotly(_figures[0]), mo.ui.plotly(_figures[1])], widths="equal", gap=2),
+            ], gap=1)
+    return (analysis_velocity_panel,)
 
 
 # ── Results table ──────────────────────────────────────────────────────────
@@ -1968,11 +2057,50 @@ def _(SUB_PANEL_STYLE, db_column_select, db_mod, form_rows_html, mo):
 
 
 @app.cell
+def _(mo, settings_store):
+    # How many tests one page of the Database table shows (0 = all). Chosen
+    # in a box of our own, not in the table: the table forgets its own
+    # choice whenever the tab is drawn again (Show chart, another tab).
+    # Kept in the settings file, so it stays after a restart too.
+    _saved = settings_store.load_raw_data_settings() or {}
+    _start = _saved.get("tests_per_page", 12)
+    if _start not in (12, 25, 50, 100, 0):
+        _start = 12
+    get_db_page_size, set_db_page_size = mo.state(_start)
+    return get_db_page_size, set_db_page_size
+
+
+@app.cell
+def _(get_active_tab, get_db_page_size, mo, set_db_page_size, settings_store):
+    # Made again whenever a tab is opened, so it always shows the choice.
+    get_active_tab()
+
+    def _remember_page_size(value):
+        set_db_page_size(value)
+        _settings = settings_store.load_raw_data_settings() or {}
+        _settings["tests_per_page"] = value
+        settings_store.save_raw_data_settings(_settings)
+
+    _options = {"12": 12, "25": 25, "50": 50, "100": 100, "all": 0}
+    _shown = "12"
+    for _text in _options:
+        if _options[_text] == get_db_page_size():
+            _shown = _text
+    db_page_size_select = mo.ui.dropdown(
+        options=_options, value=_shown, label="Tests per page",
+        allow_select_none=False, on_change=_remember_page_size,
+    )
+    return (db_page_size_select,)
+
+
+@app.cell
 def _(
+    db_page_size_select,
     get_active_tab,
     get_batch_log,
     get_columns_version,
     get_database_version,
+    get_db_page_size,
     get_tests_version,
     info_fields,
     mo,
@@ -1987,8 +2115,11 @@ def _(
     get_database_version()
 
     _table = info_fields.build_database_table()
+    _page_size = get_db_page_size()
+    if _page_size == 0:
+        _page_size = max(len(_table), 1)
     db_tests_table = mo.ui.table(
-        _table, selection="multi", page_size=12, show_column_summaries=False, show_data_types=False,
+        _table, selection="multi", page_size=_page_size, show_column_summaries=False, show_data_types=False,
     )
 
     # How many tests have been checked by hand (answered "yes").
@@ -1999,10 +2130,13 @@ def _(
     if "Parameters reviewed" in _table.columns:
         _n_params_reviewed = int((_table["Parameters reviewed"] == "yes").sum())
     database_tests_panel = mo.vstack([
-        mo.md(
-            f"**{len(_table)}** tests: CoF reviewed **{_n_cof_reviewed}**, "
-            f"parameters reviewed **{_n_params_reviewed}**."
-        ),
+        mo.hstack([
+            mo.md(
+                f"**{len(_table)}** tests: CoF reviewed **{_n_cof_reviewed}**, "
+                f"parameters reviewed **{_n_params_reviewed}**."
+            ),
+            db_page_size_select,
+        ], justify="space-between", align="center"),
         db_tests_table,
     ], gap=1)
     return database_tests_panel, db_tests_table
@@ -2018,7 +2152,7 @@ def _(db_tests_table, selected_row_ids):
 
 
 @app.cell
-def _(data_loader, db_mod, db_selected_ids, mo, results_table, table_helpers):
+def _(data_loader, db_mod, db_selected_ids, db_tests_table, mo, results_table, table_helpers):
     # What is saved of the one ticked test, and its "Open in Excel" button.
     db_excel_download = None
     db_saved_data_text = ""
@@ -2030,6 +2164,12 @@ def _(data_loader, db_mod, db_selected_ids, mo, results_table, table_helpers):
             db_saved_data_text = "No saved data for this test."
         else:
             db_saved_data_text = f"{_n_raw:,} raw samples, {_n_eval:,} evaluated cycles."
+            # The settings it was evaluated with (saved with every test)
+            _row = db_tests_table.value.iloc[0]
+            db_saved_data_text += (
+                f"  \nEvaluated with: Dyn min **{_row['Dyn min %']} %**, Dyn max **{_row['Dyn max %']} %**, "
+                f"filter **{_row['Filter pts']}** points."
+            )
 
             # A download (see open_excel_btn), only built when clicked.
             def _build_test_csv():
@@ -2966,8 +3106,9 @@ def _(build_info_form, db_mod, get_review, get_samples_version, mo):
     get_samples_version()
     _review = get_review()
     review_params_columns = []
+    # (Experimental steps is answered in the CoF review, above the chart.)
     for _column in db_mod.list_info_columns():
-        if _column["field"] != "cof_reviewed" and _column["field"] != "params_reviewed":
+        if _column["field"] not in ("cof_reviewed", "params_reviewed", "experimental_steps"):
             review_params_columns.append(_column)
     _values = {}
     if _review is not None and _review["kind"] == "params":
@@ -3015,15 +3156,46 @@ def _(build_info_form, db_mod, get_review, get_samples_version, mo):
 
 
 @app.cell
-def _(PANEL_STYLE, get_loaded_test, get_review, mo):
+def _(PANEL_STYLE, db_mod, get_loaded_test, get_review, mo):
     # The answer buttons above the chart, while a CoF review is open and its
-    # test is the one on the Analysis tab.
+    # test is the one on the Analysis tab. With them: were all steps of the
+    # experiment fine? (Starts with what is saved for the test.)
+    _review = get_review()
+    _loaded = get_loaded_test()
+    _step_options = {}
+    _choice = None
+    _uncertain = []
+    if _review is not None and _review["kind"] == "cof":
+        if _loaded is not None and _loaded["test_id"] == _review["test_id"] and _loaded["step_df"] is not None:
+            _steps = _loaded["step_df"]
+            for _position in range(len(_steps)):
+                if bool(_steps["inactive"].iloc[_position]):
+                    continue
+                _label = db_mod.step_label(_steps["Startzeit [s]"].iloc[_position], _steps["Endzeit [s]"].iloc[_position])
+                _speed = _steps["Drehzahl"].iloc[_position]
+                _shown = _label
+                if _speed == _speed and _speed is not None:
+                    _shown = f"{_label}, {float(_speed):g} U/min"
+                _step_options[_shown] = _label
+        _choice, _uncertain = db_mod.read_experimental_steps(db_mod.get_experimental_steps(_review["test_id"]))
+    _start_steps = []
+    for _shown in _step_options:
+        if _step_options[_shown] in _uncertain:
+            _start_steps.append(_shown)
+    _choice_names = {"All test steps experimentally correct": "all", "Some steps experimentally uncertain": "some"}
+    _start_choice = None
+    for _name in _choice_names:
+        if _choice_names[_name] == _choice:
+            _start_choice = _name
+    review_steps_radio = mo.ui.radio(options=_choice_names, value=_start_choice)
+    review_steps_select = mo.ui.multiselect(
+        options=_step_options, value=_start_steps, label="Uncertain steps:",
+    )
+
     review_cof_ok_btn = mo.ui.run_button(label="&#10004; CoF OK - next")
     review_cof_not_ok_btn = mo.ui.run_button(label="&#10008; CoF not OK - next")
     review_cof_skip_btn = mo.ui.run_button(label="&#8631; Skip")
     review_cof_stop_btn = mo.ui.run_button(label="&#9632; Stop reviewing")
-    _review = get_review()
-    _loaded = get_loaded_test()
     review_bar = mo.Html("")
     if (_review is not None and _review["kind"] == "cof"
             and _loaded is not None and _loaded["test_id"] == _review["test_id"]):
@@ -3037,6 +3209,9 @@ def _(PANEL_STYLE, get_loaded_test, get_review, mo):
                 "and click **Evaluate with pulse**: that new evaluation is saved when you answer. "
                 "Without a new evaluation only your answer is saved."
             ),
+            mo.hstack([
+                mo.md("**The experiment:**"), review_steps_radio, review_steps_select,
+            ], justify="start", align="center", gap=2, wrap=True),
             mo.hstack(
                 [review_cof_ok_btn, review_cof_not_ok_btn, review_cof_skip_btn, review_cof_stop_btn],
                 justify="start", gap=1, wrap=True,
@@ -3048,6 +3223,8 @@ def _(PANEL_STYLE, get_loaded_test, get_review, mo):
         review_cof_ok_btn,
         review_cof_skip_btn,
         review_cof_stop_btn,
+        review_steps_radio,
+        review_steps_select,
     )
 
 
@@ -3104,12 +3281,15 @@ def _(
     get_eval_mode,
     get_review,
     get_tests_version,
+    ignored_steps,
     mo,
     pipeline,
     plus_minus_result,
     review_cof_not_ok_btn,
     review_cof_ok_btn,
     review_next,
+    review_steps_radio,
+    review_steps_select,
     set_results_status_msg,
     set_tests_version,
     stats_result,
@@ -3128,7 +3308,30 @@ def _(
         _test_id = _review["test_id"]
         _can_answer = True
         _mode = get_eval_mode()
-        if _mode == "pulse":
+        # Were the steps of the experiment fine? Must be answered.
+        _steps_text = None
+        if review_steps_radio.value == "all":
+            _steps_text = db_mod.experimental_steps_text([])
+        elif review_steps_radio.value == "some":
+            # In time order, whatever order they were ticked in
+            _labels = []
+            for _shown in review_steps_select.options:
+                if review_steps_select.options[_shown] in review_steps_select.value:
+                    _labels.append(review_steps_select.options[_shown])
+            if len(_labels) > 0:
+                _steps_text = db_mod.experimental_steps_text(_labels)
+        if _steps_text is None:
+            _can_answer = False
+            set_results_status_msg(mo.callout(mo.md(
+                "**Not answered:** choose **All test steps experimentally correct**, or "
+                "**Some steps experimentally uncertain** and the steps, above the chart."
+            ), kind="warn"))
+        elif _mode == "pulse" or (
+            _mode == "saved"
+            and db_mod.write_ignored_steps(ignored_steps) != db_mod.write_ignored_steps(db_mod.get_ignored_steps(_test_id))
+        ):
+            # Evaluated again, or steps were ignored (or counted again)
+            # since the test was saved: saved again.
             if cof_eval is None or stats_result is None:
                 _can_answer = False
                 set_results_status_msg(mo.callout(mo.md(
@@ -3147,7 +3350,7 @@ def _(
                         df_display, df_proc, pipeline.is_filter_active(active_filter_params, df_proc),
                         cof_eval, stats_result,
                         step_df=step_df, plus_minus_result=plus_minus_result, test_id=_test_id,
-                        load_correction=_load_correction,
+                        load_correction=_load_correction, ignored_steps=ignored_steps,
                     )
                     db_mod.save_info_values(_test_id, _info)
                     db_mod.set_review_marks(_test_id, _marks)
@@ -3161,6 +3364,7 @@ def _(
                 "**Not answered:** click **Evaluate with pulse** first, so there is an evaluation to save."
             ), kind="warn"))
         if _can_answer:
+            db_mod.set_experimental_steps(_test_id, _steps_text)
             db_mod.mark_reviewed(_test_id, "cof", _review["reviewer"], _answer)
             set_tests_version(get_tests_version() + 1)
             if _answer == "no":
@@ -3867,7 +4071,7 @@ def _(calculate_btn, file_upload, get_results_status_msg, mo, open_excel_btn, PA
 
 
 @app.cell
-def _(box_value_pusher, cof_chart, eval_table_panel, get_save_msg, mo, PANEL_STYLE, pulse_eval_field, results_panel, save_info_panel):
+def _(analysis_velocity_panel, box_value_pusher, cof_chart, eval_table_panel, get_save_msg, ignore_steps_field, mo, PANEL_STYLE, pulse_eval_field, results_panel, save_info_panel):
     # The chart iframe draws its own cards (pulse-offset strip, plot) so it
     # sits on the page directly, not inside a white card of its own; the
     # tables get their own card below it.
@@ -3878,8 +4082,10 @@ def _(box_value_pusher, cof_chart, eval_table_panel, get_save_msg, mo, PANEL_STY
         cof_chart,
         # invisible; only there so the chart's JS can find and write to it
         pulse_eval_field.style({"display": "none"}),
+        ignore_steps_field.style({"display": "none"}),
         box_value_pusher,
         mo.vstack([
+            analysis_velocity_panel,
             eval_table_panel,
             results_panel,
             save_info_panel,
