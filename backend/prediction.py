@@ -127,10 +127,12 @@ def _friction_points(test_id, stroke_mm):
     return pd.DataFrame(rows, columns=columns)
 
 
-def load_saved_tests():
+def load_saved_tests(only_reviewed=False):
     """Every saved test with a stroke and friction per step: a list of
-    {"id", "file_name", "sample", "factors": {key: value or None},
-    "points": the table from _friction_points, "curves": from _make_curves}."""
+    {"id", "file_name", "sample", "test_date", "normal_force_set",
+    "factors": {key: value or None}, "points": the table from
+    _friction_points, "curves": from _make_curves}. With only_reviewed, only
+    the tests whose CoF was reviewed with "yes"."""
     found = []
     db = database.SessionLocal()
     try:
@@ -141,6 +143,8 @@ def load_saved_tests():
         for r in db.query(database.Material).all():
             materials[r.name] = r
         for test in db.query(database.Test).order_by(database.Test.id).all():
+            if only_reviewed and test.cof_reviewed != "yes":
+                continue
             factors = {}
             for key, name, unit, kind, stored_on, attribute in FACTORS:
                 value = None
@@ -154,6 +158,7 @@ def load_saved_tests():
             found.append({
                 "id": test.id, "file_name": test.file_name, "sample": test.sample,
                 "stroke_mm": test.stroke_mm, "factors": factors,
+                "test_date": test.test_date, "normal_force_set": test.normal_force_set,
             })
     finally:
         db.close()

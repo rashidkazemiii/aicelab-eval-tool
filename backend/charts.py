@@ -310,6 +310,109 @@ def build_prediction_figures(curve, neighbours):
     return figures[0], figures[1]
 
 
+# One colour and one marker shape per test series of the Compare tab, in
+# this fixed order. The first three colours can also be told apart by
+# colour-blind people; from the fourth on the shape has to help.
+SERIES_COLORS = ["#257de0", "#f47230", "#00b894", "#f2a600", "#ee7fac", "#008a17", "#6a4ce2", "#ec4647"]
+SERIES_SYMBOLS = ["circle", "square", "diamond", "triangle-up", "triangle-down", "pentagon", "star", "hexagon"]
+
+# The x-axis is logarithmic when the largest value is at least this many
+# times the smallest one; otherwise the small values would all sit at 0.
+LOG_AXIS_FROM = 20
+
+
+def _log_ticks(smallest, largest):
+    """The round numbers (1, 2, 5, 10, 20...) between two values."""
+    ticks = []
+    for power in range(-6, 7):
+        for first_digit in [1, 2, 5]:
+            tick = round(first_digit * 10.0 ** power, 8)
+            if smallest * 0.7 <= tick <= largest * 1.4:
+                ticks.append(tick)
+    return ticks
+
+
+def build_comparison_figures(table, means, all_series, x_label):
+    """The Compare tab's two charts: static and sliding friction against a
+    property of the sample. Small pale markers are the single tests, large
+    ones the mean of each sample, joined by one line per test series.
+
+    `table` and `means` come from comparison.build_table and sample_means.
+    `all_series` is the fixed list of series names the colours follow, so a
+    series keeps its colour whatever is chosen."""
+    smallest = float(table["x"].min())
+    largest = float(table["x"].max())
+    use_log = smallest > 0 and largest / smallest >= LOG_AXIS_FROM
+
+    figures = []
+    for column, y_title in [("static", "Static friction"), ("dynamic", "Sliding friction")]:
+        fig = go.Figure()
+        for number in range(len(all_series)):
+            series = all_series[number]
+            color = SERIES_COLORS[number]
+            symbol = SERIES_SYMBOLS[number]
+            tests = table[table["series"] == series]
+            if len(tests) == 0:
+                continue
+            hover_texts = []
+            for i in range(len(tests)):
+                row = tests.iloc[i]
+                text = f"{row['file_name']}<br>Sample {row['sample']}<br>Chamber: {row['chamber']}"
+                if row["temperature"] is not None and row["temperature"] == row["temperature"]:
+                    text = text + f"<br>{row['temperature']:g} \u00b0C"
+                if row["humidity"] is not None and row["humidity"] == row["humidity"]:
+                    text = text + f"<br>{row['humidity']:g} % humidity"
+                hover_texts.append(text)
+            fig.add_trace(go.Scatter(
+                x=list(tests["x"]), y=list(tests[column]), mode="markers",
+                legendgroup=series, showlegend=False, text=hover_texts,
+                marker=dict(color=color, symbol=symbol, size=8, opacity=0.35),
+                hovertemplate="%{text}<br>" + y_title + ": %{y:.4f}<extra></extra>",
+            ))
+        # The means come after all the single tests, so they lie on top
+        for number in range(len(all_series)):
+            series = all_series[number]
+            part = means[means["series"] == series]
+            if len(part) == 0:
+                continue
+            hover_texts = []
+            for i in range(len(part)):
+                hover_texts.append(
+                    f"<b>Sample {part['sample'].iloc[i]}</b>, mean of {part['n_tests'].iloc[i]} test(s)"
+                )
+            fig.add_trace(go.Scatter(
+                x=list(part["x"]), y=list(part[column]), mode="lines+markers", name=series,
+                legendgroup=series, text=hover_texts,
+                line=dict(color=SERIES_COLORS[number], width=2),
+                marker=dict(color=SERIES_COLORS[number], symbol=SERIES_SYMBOLS[number], size=12,
+                            line=dict(color="#fff", width=2)),
+                hovertemplate="%{text}<br>" + x_label + ": %{x:g}<br>" + y_title
+                              + ": %{y:.4f}<extra></extra>",
+            ))
+        x_axis = dict(title=x_label, gridcolor="#e3e6ea", linecolor="#999", zeroline=False)
+        if use_log:
+            ticks = _log_ticks(smallest, largest)
+            tick_texts = []
+            for tick in ticks:
+                tick_texts.append(f"{tick:g}")
+            x_axis["type"] = "log"
+            x_axis["tickvals"] = ticks
+            x_axis["ticktext"] = tick_texts
+        fig.update_layout(
+            height=420,
+            margin=dict(l=60, r=20, t=90, b=50),
+            title=dict(text=y_title, x=0, xref="paper", y=0.97, font=dict(size=14)),
+            plot_bgcolor="#fff", paper_bgcolor="#fff",
+            font=dict(color="#1f2a40", size=12),
+            legend=dict(orientation="h", yanchor="bottom", y=1.01, xanchor="left", x=0),
+            xaxis=x_axis,
+            yaxis=dict(title=y_title, range=[0, float(table[column].max()) * 1.08], tickformat=".2f",
+                       gridcolor="#e3e6ea", linecolor="#999", zeroline=False),
+        )
+        figures.append(fig)
+    return figures[0], figures[1]
+
+
 # Placeholder text of the hidden marimo text field the chart's "Evaluate
 # with pulse" button writes into (JSON: the per-step offsets in ms plus a
 # click nonce). The iframe's JS finds the field by this placeholder, so

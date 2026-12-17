@@ -22,8 +22,9 @@ def _():
     import batch
     import info_fields
     import prediction
+    import comparison
 
-    return batch, charts, data_loader, info_fields, mo, pipeline, prediction, results_table, settings_store, speed_pulse, table_helpers
+    return batch, charts, comparison, data_loader, info_fields, mo, pipeline, prediction, results_table, settings_store, speed_pulse, table_helpers
 
 
 # ── App init (database) ───────────────────────────────────────────────────────
@@ -3243,6 +3244,287 @@ def _(PANEL_STYLE, get_review_msg, mo, review_controls, review_current_panel, re
     return (review_tab,)
 
 
+# ── Compare (does the friction change with Ra, Rz...?) ────────────────────
+@app.cell
+def _(comparison, mo):
+    # What is chosen on the Compare tab, kept while the tab is closed.
+    get_compare_parameter, set_compare_parameter = mo.state("ra")
+    get_compare_velocity, set_compare_velocity = mo.state(comparison.ALL_VELOCITIES)
+    get_compare_direction, set_compare_direction = mo.state(comparison.BOTH_DIRECTIONS)
+    get_compare_chamber, set_compare_chamber = mo.state(comparison.ALL_CHAMBERS)
+    return (
+        get_compare_chamber,
+        get_compare_direction,
+        get_compare_parameter,
+        get_compare_velocity,
+        set_compare_chamber,
+        set_compare_direction,
+        set_compare_parameter,
+        set_compare_velocity,
+    )
+
+
+@app.cell
+def _(
+    COMPARE_TAB,
+    comparison,
+    get_active_tab,
+    get_batch_log,
+    get_database_version,
+    get_materials_version,
+    get_samples_version,
+    get_tests_version,
+):
+    # The reviewed tests, read only while this tab is open.
+    get_batch_log()
+    get_database_version()
+    get_materials_version()
+    get_samples_version()
+    get_tests_version()
+    compare_tests = []
+    if get_active_tab() == COMPARE_TAB:
+        compare_tests = comparison.load_reviewed_tests()
+    compare_parameters = comparison.parameters_to_compare(compare_tests)
+    return compare_parameters, compare_tests
+
+
+@app.cell
+def _(mo):
+    def remembered_dropdown(options, remembered, label, on_change):
+        """A dropdown that starts with the remembered value. `options` is
+        {shown text: value}; the first one is used when the remembered value
+        is not among them."""
+        shown = None
+        for text in options:
+            if shown is None or options[text] == remembered:
+                shown = text
+        return mo.ui.dropdown(
+            options=options, value=shown, label=label, on_change=on_change,
+            allow_select_none=False,
+        )
+
+    return (remembered_dropdown,)
+
+
+@app.cell
+def _(compare_parameters, get_compare_parameter, remembered_dropdown, set_compare_parameter):
+    compare_parameter_select = None
+    if len(compare_parameters) > 0:
+        _options = {}
+        for _parameter in compare_parameters:
+            _options[f"{_parameter['label']} ({_parameter['n_tests']} tests)"] = _parameter["key"]
+        compare_parameter_select = remembered_dropdown(
+            _options, get_compare_parameter(), "Compare with", set_compare_parameter,
+        )
+    return (compare_parameter_select,)
+
+
+@app.cell
+def _(
+    compare_parameter_select,
+    compare_tests,
+    comparison,
+    get_compare_chamber,
+    get_compare_direction,
+    get_compare_velocity,
+    remembered_dropdown,
+    set_compare_chamber,
+    set_compare_direction,
+    set_compare_velocity,
+):
+    compare_velocity_select = None
+    compare_direction_select = None
+    compare_chamber_select = None
+    if compare_parameter_select is not None:
+        _tests = comparison.tests_with(compare_tests, compare_parameter_select.value)
+        _options = {"mean of all velocities": comparison.ALL_VELOCITIES}
+        for _velocity in comparison.seen_velocities(_tests):
+            _options[f"{_velocity:g} m/s"] = _velocity
+        compare_velocity_select = remembered_dropdown(
+            _options, get_compare_velocity(), "Velocity", set_compare_velocity,
+        )
+        compare_direction_select = remembered_dropdown(
+            {
+                "going up and coming down": comparison.BOTH_DIRECTIONS,
+                "only going up": comparison.GOING_UP,
+                "only coming down": comparison.COMING_DOWN,
+            },
+            get_compare_direction(), "Steps", set_compare_direction,
+        )
+        _options = {"all": comparison.ALL_CHAMBERS}
+        for _chamber in comparison.seen_chambers(_tests):
+            _options[_chamber] = _chamber
+        compare_chamber_select = remembered_dropdown(
+            _options, get_compare_chamber(), "Chamber", set_compare_chamber,
+        )
+    return compare_chamber_select, compare_direction_select, compare_velocity_select
+
+
+@app.cell
+def _(
+    charts,
+    compare_chamber_select,
+    compare_direction_select,
+    compare_parameter_select,
+    compare_parameters,
+    compare_tests,
+    compare_velocity_select,
+    comparison,
+    mo,
+):
+    # The charts and the tables below them.
+    import pandas as _pd
+
+    def _table(rows):
+        return mo.ui.table(
+            _pd.DataFrame(rows), selection=None, pagination=False,
+            show_column_summaries=False, show_data_types=False,
+        )
+
+    def _trend_text(found):
+        if found["r"] is None:
+            return found["answer"]
+        return f"{found['answer']} ({found['r']:+.2f})"
+
+    def _sentence(name, parameter, found, column):
+        counts = comparison.count_answers(found, column)
+        parts = []
+        for answer in ["falls", "rises", "unclear", "too few samples"]:
+            if answer in counts:
+                parts.append(f"{answer} in {counts[answer]}")
+        return f"**{name}** when {parameter} gets higher: {', '.join(parts)} (of {len(found)} groups)"
+
+    compare_parts = []
+    if compare_parameter_select is not None:
+        _key = compare_parameter_select.value
+        _label = ""
+        for _parameter in compare_parameters:
+            if _parameter["key"] == _key:
+                _label = _parameter["label"]
+        _short = _label.split(" [")[0]
+
+        _rows, _left_out = comparison.build_table(
+            compare_tests, _key, compare_velocity_select.value,
+            compare_direction_select.value, compare_chamber_select.value,
+        )
+        # The trends always use every chamber condition, each on its own
+        _all_rows, _unused = comparison.build_table(
+            compare_tests, _key, compare_velocity_select.value,
+            compare_direction_select.value, comparison.ALL_CHAMBERS,
+        )
+
+        if len(_rows) == 0:
+            compare_parts.append(mo.callout(mo.md(
+                "No reviewed test has steps like this. Choose another velocity, direction or chamber."
+            ), kind="info"))
+        else:
+            _series = comparison.series_to_draw(compare_tests, compare_parameters, len(charts.SERIES_COLORS))
+            _means = comparison.sample_means(_rows)
+            _static_fig, _sliding_fig = charts.build_comparison_figures(_rows, _means, _series, _label)
+            compare_parts.append(mo.hstack(
+                [mo.ui.plotly(_static_fig), mo.ui.plotly(_sliding_fig)], widths="equal", gap=2,
+            ))
+            compare_parts.append(mo.md(
+                "Small pale markers: single tests. Large markers: the mean of each sample. "
+                "Each line is one test series (surface treatment, set force, year). "
+                "Move the mouse over a marker to see the file."
+            ))
+        if len(_rows) > 0 and len(_left_out) > 0:
+            compare_parts.append(mo.md(
+                f"*Left out, because they don't have the same steps as the other tests: {', '.join(_left_out)}*"
+            ))
+
+        if len(_all_rows) > 0:
+            _found = comparison.trends(_all_rows)
+            compare_parts.append(mo.Html('<hr class="divider">'))
+            compare_parts.append(mo.vstack([
+                mo.md(f"**Does the friction change with {_short}?**"),
+                mo.md(_sentence("Static friction", _short, _found, "static")),
+                mo.md(_sentence("Sliding friction", _short, _found, "dynamic")),
+                mo.md(
+                    "One group is one test series in one chamber condition. The number in brackets "
+                    "goes from -1 (always falls) over 0 (no connection) to +1 (always rises). "
+                    "\"Unclear\" means it could also be chance."
+                ),
+            ], gap=0.5))
+            _lines = []
+            for _item in _found:
+                _lines.append({
+                    "Test series": _item["series"], "Chamber": _item["chamber"],
+                    "Tests": _item["n_tests"], "Samples": _item["n_samples"],
+                    "Static friction": _trend_text(_item["static"]),
+                    "Sliding friction": _trend_text(_item["dynamic"]),
+                })
+            compare_parts.append(_table(_lines))
+
+            _repeats = comparison.repeats_that_disagree(_all_rows)
+            if len(_repeats) > 0:
+                _lines = []
+                for _item in _repeats:
+                    _friction = "sliding"
+                    if _item["column"] == "static":
+                        _friction = "static"
+                    _lines.append({
+                        "Sample": _item["sample"], "Test series": _item["series"],
+                        "Chamber": _item["chamber"], "Friction": _friction,
+                        "Lowest": f"{_item['low']:.3f} ({_item['low_file']})",
+                        "Highest": f"{_item['high']:.3f} ({_item['high_file']})",
+                        "Times higher": round(_item["factor"], 1),
+                    })
+                compare_parts.append(mo.Html('<hr class="divider">'))
+                compare_parts.append(mo.md(
+                    "**Tests to look at:** the same sample in the same conditions, but the friction "
+                    f"is more than {comparison.REPEAT_FACTOR:g} times higher in one test than in the other."
+                ))
+                compare_parts.append(_table(_lines))
+
+        if len(_rows) > 0:
+            _lines = []
+            for _i in range(len(_means)):
+                _lines.append({
+                    "Test series": _means["series"].iloc[_i], "Sample": _means["sample"].iloc[_i],
+                    _label: _means["x"].iloc[_i], "Tests": int(_means["n_tests"].iloc[_i]),
+                    "Static friction": round(float(_means["static"].iloc[_i]), 4),
+                    "Sliding friction": round(float(_means["dynamic"].iloc[_i]), 4),
+                })
+            compare_parts.append(mo.Html('<hr class="divider">'))
+            compare_parts.append(mo.md("**The mean of each sample** (the large markers)"))
+            compare_parts.append(_table(_lines))
+    return (compare_parts,)
+
+
+@app.cell
+def _(
+    PANEL_STYLE,
+    compare_chamber_select,
+    compare_direction_select,
+    compare_parameter_select,
+    compare_parts,
+    compare_velocity_select,
+    mo,
+):
+    _parts = [mo.md(
+        "Shows how the friction changes with a property of the sample, for example **Ra** or "
+        "**Rz**. It uses only the tests with *CoF reviewed = yes* "
+        "whose sample has this property filled in on the Samples tab."
+    )]
+    if compare_parameter_select is None:
+        _parts.append(mo.callout(mo.md(
+            "Nothing to compare yet: the reviewed tests need samples with at least 3 different "
+            "values of the same property. Fill them in on the **Samples** tab."
+        ), kind="info"))
+    else:
+        _parts.append(mo.hstack([
+            compare_parameter_select, compare_velocity_select,
+            compare_direction_select, compare_chamber_select,
+        ], justify="start", gap=2, wrap=True))
+        _parts = _parts + compare_parts
+    compare_tab = mo.vstack([
+        mo.vstack(_parts, gap=2).style(PANEL_STYLE),
+    ], gap=2).style({"padding": "20px 0"})
+    return (compare_tab,)
+
+
 # ── AI (predict a new test from the similar saved ones) ───────────────────
 @app.cell
 def _(mo):
@@ -3689,13 +3971,14 @@ def _(mo):
     REVIEW_TAB = "&#9989;  Review"
     SAMPLES_TAB = "&#129514;  Samples"
     MATERIALS_TAB = "&#129521;  Materials"
+    COMPARE_TAB = "&#128200;  Compare"
     AI_TAB = "&#129504;  AI"
     get_active_tab, set_active_tab = mo.state(ANALYSIS_TAB)
-    return AI_TAB, ANALYSIS_TAB, BATCH_TAB, DATABASE_TAB, MATERIALS_TAB, REVIEW_TAB, SAMPLES_TAB, get_active_tab, set_active_tab
+    return AI_TAB, ANALYSIS_TAB, BATCH_TAB, COMPARE_TAB, DATABASE_TAB, MATERIALS_TAB, REVIEW_TAB, SAMPLES_TAB, get_active_tab, set_active_tab
 
 
 @app.cell
-def _(AI_TAB, ANALYSIS_TAB, BATCH_TAB, DATABASE_TAB, MATERIALS_TAB, REVIEW_TAB, SAMPLES_TAB, ai_tab, batch_tab, database_tab, get_active_tab, materials_tab, mo, results_tab, review_tab, samples_tab):
+def _(AI_TAB, ANALYSIS_TAB, BATCH_TAB, COMPARE_TAB, DATABASE_TAB, MATERIALS_TAB, REVIEW_TAB, SAMPLES_TAB, ai_tab, batch_tab, compare_tab, database_tab, get_active_tab, materials_tab, mo, results_tab, review_tab, samples_tab):
     # Only the active tab's real content goes into the page. mo.ui.tabs puts
     # every tab's HTML into the one output marimo sizes against its 5 MB
     # limit, and each tab can hold a chart of ~2 MB - both at once was what
@@ -3718,6 +4001,7 @@ def _(AI_TAB, ANALYSIS_TAB, BATCH_TAB, DATABASE_TAB, MATERIALS_TAB, REVIEW_TAB, 
         REVIEW_TAB: _placeholder,
         SAMPLES_TAB: _placeholder,
         MATERIALS_TAB: _placeholder,
+        COMPARE_TAB: _placeholder,
         AI_TAB: _placeholder,
     }
     if get_active_tab() == BATCH_TAB:
@@ -3730,6 +4014,8 @@ def _(AI_TAB, ANALYSIS_TAB, BATCH_TAB, DATABASE_TAB, MATERIALS_TAB, REVIEW_TAB, 
         tab_contents[SAMPLES_TAB] = samples_tab
     elif get_active_tab() == MATERIALS_TAB:
         tab_contents[MATERIALS_TAB] = materials_tab
+    elif get_active_tab() == COMPARE_TAB:
+        tab_contents[COMPARE_TAB] = compare_tab
     elif get_active_tab() == AI_TAB:
         tab_contents[AI_TAB] = ai_tab
     else:
