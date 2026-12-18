@@ -37,6 +37,7 @@ from sqlalchemy.orm import DeclarativeBase, relationship, sessionmaker
 
 from physics.utility_functions import STATIC_PEAK_RULE
 from speed_pulse import step_label as pulse_step_label
+from pipeline import NOTE_UNCERTAIN
 
 _DB_PATH = os.path.join(os.path.dirname(__file__), "tribology.db")
 DATABASE_URL = f"sqlite:///{_DB_PATH}"
@@ -798,7 +799,8 @@ def _range_numbers(text_range):
 def get_step_results(test_id: int) -> pd.DataFrame:
     """One row per evaluated step of a saved test, in time order: start and
     end time [s], speed [U/min] (None when unknown), and the step's static
-    and dynamic mean CoF with their standard deviations. Steps without
+    and dynamic mean CoF with their standard deviations, and "uncertain"
+    (True when the step is marked experimentally uncertain). Steps without
     numbers (skipped as noisy, or no cycles) are left out.
 
     A result row only knows its time range as text ("60.0-80.0"), so it is
@@ -810,8 +812,14 @@ def get_step_results(test_id: int) -> pd.DataFrame:
             .order_by(Step.step_index).all()
         )
         results = db.query(Result).filter(Result.test_id == test_id).all()
+        test = db.query(Test).filter(Test.id == test_id).first()
     finally:
         db.close()
+    # Uncertain steps: the note of the result, or (for tests answered before
+    # the note was saved) the test's "Experimental steps" answer.
+    uncertain_names = []
+    if test is not None:
+        _answer, uncertain_names = read_experimental_steps(test.experimental_steps)
 
     rows = []
     for r in results:
@@ -835,9 +843,10 @@ def get_step_results(test_id: int) -> pd.DataFrame:
             "static_sd": r.static_sd,
             "dynamic_mean": r.dynamic_mean_cof,
             "dynamic_sd": r.dynamic_sd,
+            "uncertain": r.note == NOTE_UNCERTAIN or step_label(start, end) in uncertain_names,
         })
     table = pd.DataFrame(rows, columns=[
-        "start", "end", "speed", "static_mean", "static_sd", "dynamic_mean", "dynamic_sd",
+        "start", "end", "speed", "static_mean", "static_sd", "dynamic_mean", "dynamic_sd", "uncertain",
     ])
     return table.sort_values("start").reset_index(drop=True)
 
@@ -1090,6 +1099,7 @@ def load_test_for_analysis(test_id: int, with_pulse_boxes: bool = True) -> dict:
         static_method = test.static_method or "fixed_window"
         pulse_boxes_text = test.pulse_boxes
         ignored_steps = read_ignored_steps(test.ignored_steps)
+        _answer, uncertain_steps = read_experimental_steps(test.experimental_steps)
         cycles = (
             db.query(PerCycle).filter(PerCycle.test_id == test_id)
             .order_by(PerCycle.cycle_index).all()
@@ -1170,6 +1180,7 @@ def load_test_for_analysis(test_id: int, with_pulse_boxes: bool = True) -> dict:
         },
         "step_df": step_df,
         "ignored_steps": ignored_steps,
+        "uncertain_steps": uncertain_steps,
     }
 
 
@@ -2103,12 +2114,20 @@ def step_label(start, end):
     return pulse_step_label(start, end)
 
 
+def _step_start(label):
+    """The start time of a step name like "102-105 s" (for sorting)."""
+    try:
+        return float(str(label).split("-")[0])
+    except ValueError:
+        return 0.0
+
+
 def experimental_steps_text(uncertain_labels):
     """The stored answer: "all correct" when no step is uncertain, else
-    "uncertain: 102-105 s, 105-108 s"."""
+    "uncertain: 102-105 s, 105-108 s" (in time order)."""
     if len(uncertain_labels) == 0:
         return STEPS_ALL_CORRECT
-    return STEPS_UNCERTAIN + ", ".join(uncertain_labels)
+    return STEPS_UNCERTAIN + ", ".join(sorted(uncertain_labels, key=_step_start))
 
 
 def read_experimental_steps(text_value):
@@ -2126,6 +2145,13 @@ def read_experimental_steps(text_value):
         if part.strip() != "":
             labels.append(part.strip())
     return "some", labels
+
+
+def get_uncertain_steps(test_id):
+    """The steps marked experimentally uncertain for a test (a list of
+    names like "60-80 s"; [] when none)."""
+    _answer, labels = read_experimental_steps(get_experimental_steps(test_id))
+    return labels
 
 
 def get_experimental_steps(test_id):

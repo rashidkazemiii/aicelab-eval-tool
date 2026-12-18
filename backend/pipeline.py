@@ -317,6 +317,7 @@ def find_pulse_boxes(df_display, df_proc, step_df, saved_minima, saved_cycles, e
 NOTE_SKIPPED_NOISY = "Skipped: noisy"
 NOTE_NO_CYCLES = "Skipped: no cycles"
 NOTE_IGNORED = "Ignored by hand"
+NOTE_UNCERTAIN = "Experimentally uncertain"
 
 
 def _steps_or_whole_file(df_display, step_df):
@@ -356,14 +357,16 @@ def counted_cycles(cof_res, steps, ignored_steps):
     return cof_res[keep].reset_index(drop=True)
 
 
-def compute_stats(cof_eval, df_display, step_df, ignored_steps=None):
+def compute_stats(cof_eval, df_display, step_df, ignored_steps=None, uncertain_steps=None):
     """Per-step CoF statistics for the current evaluation. Falls back to a
     single synthetic step spanning the whole file when there's no step data.
     Every active step gets a row, in time order: a step that produced no
     cycles keeps its time range with empty numbers, and its "Note" says why
     it was not used. The steps ignored by hand (`ignored_steps`, names
-    like "60-80 s") get empty numbers and the note "Ignored by hand".
-    Raises on conversion/computation error.
+    like "60-80 s") get empty numbers and the note "Ignored by hand". The
+    steps marked experimentally uncertain (`uncertain_steps`, the same kind
+    of names) keep their numbers and get the note "Experimentally
+    uncertain". Raises on conversion/computation error.
     """
     steps = _steps_or_whole_file(df_display, step_df)
     stats = stat_funcs.CoF_Stat(counted_cycles(cof_eval["cof_res"], steps, ignored_steps), steps)
@@ -389,6 +392,8 @@ def compute_stats(cof_eval, df_display, step_df, ignored_steps=None):
         elif time_range in stats_rows_by_range:
             row = stats_rows_by_range[time_range]
             row["Note"] = ""
+            if is_ignored_step(step, uncertain_steps):
+                row["Note"] = NOTE_UNCERTAIN
         else:
             row = {"Time Range": time_range}
             if position in skipped_steps:
@@ -406,7 +411,7 @@ def step_results_from_stats(stats, step_df):
     static_mean, static_sd, dynamic_mean, dynamic_sd), so the velocity
     charts can be drawn before the test is saved. Steps without numbers are
     left out."""
-    columns = ["start", "end", "speed", "static_mean", "static_sd", "dynamic_mean", "dynamic_sd"]
+    columns = ["start", "end", "speed", "static_mean", "static_sd", "dynamic_mean", "dynamic_sd", "uncertain"]
     rows = []
     if stats is not None and step_df is not None and "Drehzahl" in step_df.columns:
         for _, stats_row in stats.iterrows():
@@ -432,6 +437,7 @@ def step_results_from_stats(stats, step_df):
                 "start": start, "end": end, "speed": speed,
                 "static_mean": float(static_mean), "static_sd": stats_row.get("Static Std Dev"),
                 "dynamic_mean": float(dynamic_mean), "dynamic_sd": stats_row.get("Dynamic Std Dev"),
+                "uncertain": stats_row.get("Note") == NOTE_UNCERTAIN,
             })
     table = pd.DataFrame(rows, columns=columns)
     return table.sort_values("start").reset_index(drop=True)

@@ -82,7 +82,7 @@ def build_saved_test_figure(raw_df, eval_df):
     add_cof_marker_trace(fig, de["Dynamic end time [s]"], de["Dynamic end CoF"], "dynamic_end", "Dynamic end")
     fig.update_layout(
         height=420,
-        xaxis_title="Time [s]", yaxis_title="CoF [-]",
+        xaxis_title="Time [s]", yaxis_title=COF_AXIS_TITLE,
         margin=dict(l=60, r=20, t=20, b=50),
         plot_bgcolor="#fff", paper_bgcolor="#fff",
         font=dict(color="#1f2a40", size=12),
@@ -96,6 +96,9 @@ def build_saved_test_figure(raw_df, eval_df):
 
 # The y-axis title of the charts with the mean static and sliding friction.
 COF_AXIS_TITLE = "Coefficient of friction"
+# The colour of a step marked experimentally uncertain (as its button in
+# the pulse strip).
+UNCERTAIN_COLOR = "#e67e22"
 
 
 def _nice_tick_step(largest):
@@ -128,6 +131,8 @@ def build_friction_velocity_figures(step_results, stroke_mm, title, all_steps=No
     it decides where the fastest step is, so the axis turns at the test's
     real top speed even when that step was skipped as noisy (it then just
     has no point). Without it, the fastest evaluated step is used.
+    Steps marked experimentally uncertain (column "uncertain", if there is
+    one) are drawn in orange.
     Returns (static figure, sliding figure), or None when no step has a
     speed.
     """
@@ -227,6 +232,29 @@ def build_friction_velocity_figures(step_results, stroke_mm, title, all_steps=No
             error_y=dict(type="data", array=error, visible=has_spread, thickness=1, width=4),
             hovertemplate="%{y:.4f} &plusmn; %{error_y.array:.4f}<extra></extra>",
         ))
+        # The experimentally uncertain steps again on top, in orange.
+        uncertain_x = []
+        uncertain_y = []
+        uncertain_error = []
+        if "uncertain" in rows.columns:
+            for k in range(len(order)):
+                if bool(rows.loc[order[k], "uncertain"]):
+                    uncertain_x.append(x[k])
+                    uncertain_y.append(y[k])
+                    uncertain_error.append(error[k])
+        if len(uncertain_x) > 0:
+            fig.add_trace(go.Scatter(
+                x=uncertain_x, y=uncertain_y, mode="markers", name="Experimentally uncertain",
+                marker=dict(color=UNCERTAIN_COLOR, size=11, symbol="diamond"),
+                error_y=dict(type="data", array=uncertain_error, visible=has_spread,
+                             thickness=1.5, width=4, color=UNCERTAIN_COLOR),
+                hovertemplate="%{y:.4f} &plusmn; %{error_y.array:.4f} (experimentally uncertain)<extra></extra>",
+            ))
+            fig.add_annotation(
+                text="\u25c6 experimentally uncertain", xref="paper", yref="paper", x=0.5, y=1.02,
+                xanchor="center", yanchor="bottom", showarrow=False,
+                font=dict(size=12, color=UNCERTAIN_COLOR),
+            )
         # Same fixed 0 - 0.35 range as the report charts, so tests can be
         # compared by eye; taller only when a point needs it.
         top = 0.35
@@ -429,9 +457,9 @@ def build_comparison_figures(table, means, all_series, x_label):
 # click nonce). The iframe's JS finds the field by this placeholder, so
 # app.py must create the field with exactly this text.
 PULSE_EVAL_PLACEHOLDER = "__pulse_eval_request__"
-# The same for the steps ignored by hand (JSON: {"key": ignore_key,
-# "steps": ["60-80 s", ...]}).
-IGNORE_STEPS_PLACEHOLDER = "__ignored_steps__"
+# The same for the steps marked by hand in the pulse strip (JSON: {"key":
+# ignore_key, "ignored": ["60-80 s", ...], "uncertain": [...]}).
+STEP_MARKS_PLACEHOLDER = "__step_marks__"
 
 def signal_for_chart(times, values):
     """One measured signal for a line trace of the chart: every sample, none
@@ -528,7 +556,7 @@ def build_cof_figure(df_display, df_proc, cof_eval, step_df, filter_active, spee
 
     fig.update_layout(
         height=420,
-        xaxis_title="Time [s]", yaxis_title="CoF [-]",
+        xaxis_title="Time [s]", yaxis_title=COF_AXIS_TITLE,
         margin=dict(l=60, r=20, t=20, b=50),
         plot_bgcolor="#fff", paper_bgcolor="#fff",
         font=dict(color="#1f2a40", size=12),
@@ -542,7 +570,7 @@ def build_cof_figure(df_display, df_proc, cof_eval, step_df, filter_active, spee
 
 
 def figure_to_zoom_iframe_html(fig, zoom_key="default", pulse_key=None, pulse_boxes=None,
-                               ignore_key=None, ignored_steps=None):
+                               ignore_key=None, ignored_steps=None, uncertain_steps=None):
     """Wrap `fig` in a self-contained <iframe> tag with persistent x-zoom.
 
     The Y-axis is fixedrange (locked against manual drag/scroll) but is NOT
@@ -576,11 +604,12 @@ def figure_to_zoom_iframe_html(fig, zoom_key="default", pulse_key=None, pulse_bo
     zoom_key); a new key fills the boxes from `pulse_boxes` again.
 
     `ignore_key` (None = off): every step's box in the pulse strip gets an
-    Ignore button; a click leaves the step out of the results, a second
-    click counts it again. The browser keeps the list under this key and
-    sends it to the hidden field IGNORE_STEPS_PLACEHOLDER. `ignored_steps`
-    is the list it starts with (the one saved with a loaded test), names
-    like "60-80 s".
+    Ignore button (the step is left out of the results) and an Uncertain
+    button (the step is marked experimentally uncertain); a second click
+    undoes it. The browser keeps both lists under this key and sends them
+    to the hidden field STEP_MARKS_PLACEHOLDER. `ignored_steps` and
+    `uncertain_steps` are the lists it starts with (the ones saved with a
+    loaded test), names like "60-80 s".
     """
     # CDN URL is pinned to the installed plotly version (avoids version mismatch).
     buf = io.StringIO()
@@ -608,7 +637,7 @@ def figure_to_zoom_iframe_html(fig, zoom_key="default", pulse_key=None, pulse_bo
     start_offsets_json = json.dumps(start_offsets)
     start_reversed_json = json.dumps(start_reversed)
     pulse_eval_placeholder_json = json.dumps(PULSE_EVAL_PLACEHOLDER)
-    ignore_placeholder_json = json.dumps(IGNORE_STEPS_PLACEHOLDER)
+    ignore_placeholder_json = json.dumps(STEP_MARKS_PLACEHOLDER)
     if ignore_key is None:
         ignore_key_json = "null"
     else:
@@ -618,6 +647,11 @@ def figure_to_zoom_iframe_html(fig, zoom_key="default", pulse_key=None, pulse_bo
         for name in ignored_steps:
             start_ignored.append(str(name))
     start_ignored_json = json.dumps(start_ignored)
+    start_uncertain = []
+    if uncertain_steps is not None:
+        for name in uncertain_steps:
+            start_uncertain.append(str(name))
+    start_uncertain_json = json.dumps(start_uncertain)
 
     iframe_html = f"""<!DOCTYPE html>
 <html><head>
@@ -637,7 +671,7 @@ body{{margin:0;overflow:hidden;font-family:system-ui,sans-serif;background:trans
 #pulse-title{{font-weight:700;font-size:10.5px;letter-spacing:.8px;
   text-transform:uppercase;color:#7a8390;white-space:nowrap;margin-bottom:6px}}
 #pulse-row{{display:flex;align-items:center;flex-wrap:wrap;gap:6px 8px;font-size:11.5px;color:#555}}
-#pulse-row label{{display:grid;grid-template-columns:132px 62px 26px auto;align-items:center;gap:6px;
+#pulse-row label{{display:grid;grid-template-columns:132px 62px 26px auto auto;align-items:center;gap:6px;
   padding:2px 6px 2px 8px;background:#fff;border:1px solid #dfe3e8;border-radius:5px;white-space:nowrap}}
 #pulse-row label span{{color:#444;overflow:hidden;text-overflow:ellipsis}}
 #pulse-row label b{{font-weight:600;color:#1f2a40;margin-right:4px}}
@@ -660,6 +694,9 @@ body{{margin:0;overflow:hidden;font-family:system-ui,sans-serif;background:trans
 #pulse-row button.ign:hover{{background:#eef1f4}}
 #pulse-row button.ign.on{{color:#fff;background:#c0392b;border-color:#c0392b}}
 #pulse-row label.ignored span{{text-decoration:line-through;color:#c0392b}}
+/* "Uncertain": the step is marked experimentally uncertain. Orange when on. */
+#pulse-row button.ign.unc.on{{background:#e67e22;border-color:#e67e22}}
+#pulse-row label.uncertain{{background:#fdf2e6;border-color:#f0c08a}}
 /* "Reverse all": the same look as the small buttons, with a text. */
 #pulse-row button#pulse-reverse-all{{color:#1f2a40;background:#fff;border-color:#cfd5dc}}
 #pulse-row button#pulse-reverse-all:hover{{background:#eef1f4}}
@@ -834,37 +871,64 @@ function setupPulseOffset() {{
   // Every step's Reverse button, for "Reverse all"
   var revButtons = [];
 
-  // The steps ignored by hand (names like "60-80 s"), kept per test
-  // (IGNORE_KEY) like the offsets, started from the saved list. Sent to
-  // Python 1 s after the last click: the page (and this chart) is drawn
-  // again when the results change, so quick clicks cause that only once.
-  var ignored = null, ignoreTimer = null;
+  // The steps marked by hand (names like "60-80 s"): marks.ignored (left
+  // out of the results) and marks.uncertain (experimentally uncertain).
+  // Kept per test (IGNORE_KEY) like the offsets, started from the saved
+  // lists. Sent to Python 1 s after the last click: the page (and this
+  // chart) is drawn again when the results change, so quick clicks cause
+  // that only once.
+  var marks = null, marksTimer = null;
   if (IGNORE_KEY !== null) {{
     try {{
-      window.parent.__cofIgnoredSteps = window.parent.__cofIgnoredSteps || {{}};
-      if (!(IGNORE_KEY in window.parent.__cofIgnoredSteps)) {{
-        window.parent.__cofIgnoredSteps[IGNORE_KEY] = START_IGNORED.slice();
+      window.parent.__cofStepMarks = window.parent.__cofStepMarks || {{}};
+      if (!(IGNORE_KEY in window.parent.__cofStepMarks)) {{
+        window.parent.__cofStepMarks[IGNORE_KEY] = {{
+          ignored: START_IGNORED.slice(), uncertain: START_UNCERTAIN.slice()
+        }};
       }}
-      ignored = window.parent.__cofIgnoredSteps[IGNORE_KEY];
-    }} catch(e) {{ ignored = START_IGNORED.slice(); }}
-  }}
-  function toggleIgnored(button) {{
-    var name = button.dataset.stepName;
-    var at = ignored.indexOf(name);
-    if (at >= 0) {{
-      ignored.splice(at, 1);
-      button.classList.remove("on");
-      button.parentNode.classList.remove("ignored");
-    }} else {{
-      ignored.push(name);
-      button.classList.add("on");
-      button.parentNode.classList.add("ignored");
+      marks = window.parent.__cofStepMarks[IGNORE_KEY];
+    }} catch(e) {{
+      marks = {{ ignored: START_IGNORED.slice(), uncertain: START_UNCERTAIN.slice() }};
     }}
-    if (ignoreTimer !== null) clearTimeout(ignoreTimer);
-    ignoreTimer = setTimeout(function() {{
-      ignoreTimer = null;
-      pushToMarimo(IGNORE_PLACEHOLDER, {{ key: IGNORE_KEY, steps: ignored }});
+  }}
+  // kind: "ignored" or "uncertain" - the list, and the class the step's
+  // box gets while it is marked.
+  function toggleMark(button, kind) {{
+    var list = marks[kind];
+    var name = button.dataset.stepName;
+    var at = list.indexOf(name);
+    if (at >= 0) {{
+      list.splice(at, 1);
+      button.classList.remove("on");
+      button.parentNode.classList.remove(kind);
+    }} else {{
+      list.push(name);
+      button.classList.add("on");
+      button.parentNode.classList.add(kind);
+    }}
+    if (marksTimer !== null) clearTimeout(marksTimer);
+    marksTimer = setTimeout(function() {{
+      marksTimer = null;
+      pushToMarimo(IGNORE_PLACEHOLDER, {{ key: IGNORE_KEY, ignored: marks.ignored, uncertain: marks.uncertain }});
     }}, 1000);
+  }}
+  function addMarkButton(label, kind, text, title, stepName) {{
+    var button = document.createElement("button");
+    button.type = "button";
+    button.className = "ign";
+    if (kind === "uncertain") {{ button.className = "ign unc"; }}
+    button.textContent = text;
+    button.title = title;
+    button.dataset.stepName = stepName;
+    if (marks[kind].indexOf(stepName) >= 0) {{
+      button.classList.add("on");
+      label.classList.add(kind);
+    }}
+    button.addEventListener("click", function(ev) {{
+      ev.preventDefault();
+      toggleMark(ev.currentTarget, kind);
+    }});
+    label.appendChild(button);
   }}
 
   for (var s = 0; s < steps.length; s++) {{
@@ -913,22 +977,13 @@ function setupPulseOffset() {{
     }}
     label.appendChild(text); label.appendChild(box); label.appendChild(revButton);
     // "Ignore": leaves this step out of the results (and the saved ones).
-    if (ignored !== null && !steps[s].noisy) {{
-      var ignoreButton = document.createElement("button");
-      ignoreButton.type = "button";
-      ignoreButton.className = "ign";
-      ignoreButton.textContent = "Ignore";
-      ignoreButton.title = "Leave this step out of the results (click again to count it)";
-      ignoreButton.dataset.stepName = steps[s].label;
-      if (ignored.indexOf(steps[s].label) >= 0) {{
-        ignoreButton.classList.add("on");
-        label.classList.add("ignored");
-      }}
-      ignoreButton.addEventListener("click", function(ev) {{
-        ev.preventDefault();
-        toggleIgnored(ev.currentTarget);
-      }});
-      label.appendChild(ignoreButton);
+    // "Uncertain": keeps it, marked as experimentally uncertain.
+    if (marks !== null && !steps[s].noisy) {{
+      addMarkButton(label, "ignored", "Ignore",
+        "Leave this step out of the results (click again to count it)", steps[s].label);
+      addMarkButton(label, "uncertain", "Uncertain",
+        "Mark this step experimentally uncertain: its data stay in the database and are counted, "
+        + "but are marked (e.g. deformed ice, extra noise). Click again to unmark it.", steps[s].label);
     }}
     row.appendChild(label);
   }}
@@ -972,6 +1027,7 @@ var PULSE_EVAL_PLACEHOLDER = {pulse_eval_placeholder_json};
 var IGNORE_PLACEHOLDER = {ignore_placeholder_json};
 var IGNORE_KEY = {ignore_key_json};
 var START_IGNORED = {start_ignored_json};
+var START_UNCERTAIN = {start_uncertain_json};
 
 var PULSE_KEY = {pulse_key_json};
 var START_OFFSETS = {start_offsets_json};

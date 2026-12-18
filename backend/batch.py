@@ -49,13 +49,15 @@ def make_plan(uploaded_files, raw_params, filter_params, eval_params):
     }
 
 
-def evaluate_file(raw_text, raw_params, filter_params, eval_params, ignored_steps=None):
+def evaluate_file(raw_text, raw_params, filter_params, eval_params, ignored_steps=None,
+                  uncertain_steps=None):
     """Run one file (its text) through the whole pipeline. Returns a dict
     with the pieces database.save_full_evaluation needs. Raises on any
     error. With raw_params["automatic"], the rows and columns are read from
     the file itself (data_loader.detect_raw_data_settings), so files with
     different layouts can be run together. The steps in `ignored_steps`
-    (ignored by hand, names like "60-80 s") are left out of the results."""
+    (ignored by hand, names like "60-80 s") are left out of the results;
+    the steps in `uncertain_steps` get the note "Experimentally uncertain"."""
     if raw_params.get("automatic"):
         detected, problems = data_loader.detect_raw_data_settings(raw_text)
         if len(problems) > 0:
@@ -79,7 +81,7 @@ def evaluate_file(raw_text, raw_params, filter_params, eval_params, ignored_step
         raise Exception("could not build the speed pulse")
 
     cof_eval = evaluate_best_position(df_display, pulse, eval_params)
-    stats_result = pipeline.compute_stats(cof_eval, df_display, step_df, ignored_steps)
+    stats_result = pipeline.compute_stats(cof_eval, df_display, step_df, ignored_steps, uncertain_steps)
     plus_minus_result = pipeline.compute_plus_minus_stats(
         cof_eval, df_display, step_df, stats_result, ignored_steps,
     )
@@ -124,7 +126,9 @@ def evaluate_saved_test(test_id):
     cof_eval = evaluate_best_position(df_display, pulse, saved["eval_params"])
     # Steps ignored by hand stay ignored
     ignored_steps = saved["ignored_steps"]
-    stats_result = pipeline.compute_stats(cof_eval, df_display, step_df, ignored_steps)
+    stats_result = pipeline.compute_stats(
+        cof_eval, df_display, step_df, ignored_steps, saved["uncertain_steps"],
+    )
     return {
         "cof_eval": cof_eval,
         "stats_result": stats_result,
@@ -162,14 +166,16 @@ def run_one(plan, name, overwrite):
         raw_params = dict(plan["raw_params"])
         if existing is not None and existing.load_correction is not None:
             raw_params["nlc"] = database.load_correction_to_text(existing.load_correction)
-        # So do the steps ignored by hand.
+        # So do the steps ignored by hand or marked uncertain.
         ignored_steps = []
+        uncertain_steps = []
         if existing is not None:
             ignored_steps = database.get_ignored_steps(existing.id)
+            uncertain_steps = database.get_uncertain_steps(existing.id)
         result = evaluate_file(
             raw_text,
             raw_params, plan["filter_params"], plan["eval_params"],
-            ignored_steps,
+            ignored_steps, uncertain_steps,
         )
         # The information typed in for the old copy moves to the new one,
         # with its id and who reviewed it. save_full_evaluation replaces the
